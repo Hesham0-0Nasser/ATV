@@ -115,6 +115,24 @@ pub fn explain(error: &AtvError) -> ErrorView {
             "That password or key file doesn’t match this video. Check it and try again.",
             String::new(),
         ),
+        AtvError::IdentityRequired => view(
+            "identity_required",
+            "This video is locked for specific people",
+            "Choose your identity file (.atvid) to open it.",
+            String::new(),
+        ),
+        AtvError::NotARecipient => view(
+            "not_recipient",
+            "This video is not locked for you",
+            "It was locked for other people. Ask the sender to lock it again for you: send them your public file (.atvpub).",
+            String::new(),
+        ),
+        AtvError::BadSignature => view(
+            "bad_signature",
+            "The signature on this video is not valid",
+            "The video was changed after it was signed, or the signature was forged, so nothing was restored.",
+            String::new(),
+        ),
         AtvError::WeakPassword => view(
             "weak_password",
             "This password is too easy to guess",

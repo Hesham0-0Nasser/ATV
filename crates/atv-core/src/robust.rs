@@ -235,7 +235,7 @@ impl GroupCodec {
         let (data, parity) = word.split_at(TAG_LEN);
         if self.tag_encoder.encode(data).ecc() != parity {
             let (fixed, _) = self.tag_decoder.correct_err_count(&word, None).ok()?;
-            word.truncate(0);
+            word.clear();
             word.extend_from_slice(fixed.data());
         }
         read_tag_bytes(word.get(..TAG_LEN)?)
@@ -411,7 +411,7 @@ impl LdpcGroupCodec {
         let (data, parity) = word.split_at(TAG_LEN);
         if self.tag_encoder.encode(data).ecc() != parity {
             let (fixed, _) = self.tag_decoder.correct_err_count(&word, None).ok()?;
-            word.truncate(0);
+            word.clear();
             word.extend_from_slice(fixed.data());
         }
         read_tag_bytes(word.get(..TAG_LEN)?)

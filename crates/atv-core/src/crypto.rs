@@ -171,11 +171,11 @@ pub fn generate_key_file(path: &Path) -> Result<(), AtvError> {
     Ok(())
 }
 
-fn hex_digit(nibble: u8) -> char {
+pub(crate) fn hex_digit(nibble: u8) -> char {
     char::from(b"0123456789abcdef"[usize::from(nibble & 0x0F)])
 }
 
-fn hex_value(digit: u8) -> Option<u8> {
+pub(crate) fn hex_value(digit: u8) -> Option<u8> {
     match digit {
         b'0'..=b'9' => Some(digit - b'0'),
         b'a'..=b'f' => Some(digit - b'a' + 10),
@@ -216,7 +216,7 @@ fn read_key_file(path: &Path) -> Result<Key, AtvError> {
 }
 
 /// Random bytes from the operating system's secure source.
-fn random_bytes<const N: usize>() -> Result<[u8; N], AtvError> {
+pub(crate) fn random_bytes<const N: usize>() -> Result<[u8; N], AtvError> {
     let mut bytes = [0u8; N];
     getrandom::fill(&mut bytes).map_err(|error| {
         AtvError::Io(io::Error::other(format!(
@@ -310,6 +310,38 @@ pub(crate) fn lock(protection: &Protection, header: &mut Header) -> Result<Key, 
         header.argon_parallelism = ARGON_PARALLELISM;
     }
     derive(password, key_file, header)
+}
+
+/// Encode side, for a video locked for people (spec 6.5): fill in the header's
+/// encryption fields and make the random file key that the recipient stanzas
+/// will carry. Returns the stream key that seals the video, and the file key.
+pub(crate) fn lock_for_people(
+    recipients: usize,
+    header: &mut Header,
+) -> Result<(Key, Key), AtvError> {
+    let count = u8::try_from(recipients)
+        .ok()
+        .filter(|&count| count > 0 && usize::from(count) <= crate::identity::MAX_RECIPIENTS)
+        .ok_or_else(|| {
+            AtvError::invalid(format!(
+                "a video can be locked for 1 to {} people",
+                crate::identity::MAX_RECIPIENTS
+            ))
+        })?;
+    header.encrypted = true;
+    header.recipients = count;
+    header.version = crate::format::header::VERSION_4;
+    header.salt = random_bytes()?;
+    header.nonce_prefix = random_bytes()?;
+    let file_key: Key = Zeroizing::new(random_bytes()?);
+    let key = key_from_file_key(&file_key, header)?;
+    Ok((key, file_key))
+}
+
+/// The stream key of a video locked for people, from the file key that a
+/// recipient stanza carries.
+pub(crate) fn key_from_file_key(file_key: &Key, header: &Header) -> Result<Key, AtvError> {
+    stream_key(None, Some(file_key), &header.salt)
 }
 
 /// Decode side: derive the key for an encrypted video from what was given.

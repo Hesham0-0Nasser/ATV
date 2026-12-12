@@ -54,6 +54,8 @@ pub fn encode_options(
         compress: false,
         smallest: false,
         protection: None,
+        recipients: Vec::new(),
+        sign_with: None,
         verify: false,
         keep_unverified: false,
         frame_rate: None,
@@ -72,6 +74,7 @@ pub fn decode_options(
         video: video.to_path_buf(),
         output_dir: output_dir.to_path_buf(),
         protection: protection.cloned(),
+        identity: None,
         tools: tools.clone(),
     }
 }

@@ -9,6 +9,8 @@
 //! - [`encode`] writes a video, [`decode`] restores the files from one.
 //! - [`probe`] reads a video's header; [`estimate`] predicts a video's size.
 //! - [`generate_key_file`] makes a key file for encryption.
+//! - [`generate_identity`] makes a post-quantum identity: lock videos for
+//!   people ([`PublicIdentity`]) and sign them.
 //! - [`measure_damage`] compares a copy of a video with its original (for testing sites).
 //! - [`find_ytdlp`], [`youtube_details`] and [`download_youtube`] fetch a video from YouTube.
 //! - [`latest_release`] and [`install_tool`] keep ffmpeg, yt-dlp and Deno up to date.
@@ -17,6 +19,9 @@
 //! from another thread with a [`CancelToken`]. Nothing here reads a whole input
 //! into memory.
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+// A style lint new in Rust 1.100. The loops it points at are correct and
+// measured; rewriting them would touch code unrelated to the lint.
+#![allow(clippy::chunks_exact_to_as_chunks)]
 
 mod archive;
 mod crypto;
@@ -26,6 +31,7 @@ mod error;
 mod ffmpeg;
 mod format;
 mod frames;
+mod identity;
 mod lab;
 mod ldpc;
 mod progress;
@@ -45,6 +51,10 @@ pub use decode::{decode, probe};
 pub use encode::{encode, estimate, estimate_packed, measure_packed};
 pub use error::AtvError;
 pub use ffmpeg::{FfmpegTools, find_ffmpeg};
+pub use identity::{
+    Identity, MAX_NAME_LEN, MAX_RECIPIENTS, PublicIdentity, Signer, generate_identity,
+    read_identity, read_public_identity, write_public_identity,
+};
 pub use lab::{DamageReport, measure_damage};
 pub use tools::{
     Release, Tool, install as install_tool, is_newer, latest_release, managed_program,

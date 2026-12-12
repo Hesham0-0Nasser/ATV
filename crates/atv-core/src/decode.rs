@@ -13,6 +13,7 @@ use crate::ffmpeg::{self, Decoder, FfmpegTools, StreamInfo};
 use crate::format::header::{HEADER_LEN, Header};
 use crate::format::{Layout, grid};
 use crate::frames::{self, FrameReader, FrameSource, HEADER_FRAMES};
+use crate::identity::{self, Identity, SIGNATURE_LEN, STANZA_LEN, Signer};
 use crate::progress::Ctx;
 use crate::stream::{HASH_LEN, HashingReader, TrailerReader};
 use crate::types::{
@@ -69,6 +70,7 @@ fn run(opts: &DecodeOptions, ctx: &Ctx) -> Result<DecodeReport, AtvError> {
         sizing.resolution,
         &opts.output_dir,
         opts.protection.as_ref(),
+        opts.identity.as_ref(),
         ctx,
     )
 }
@@ -165,26 +167,43 @@ pub(crate) fn is_16_by_9(width: u32, height: u32) -> bool {
     wide.abs_diff(tall) * 100 <= tall
 }
 
+/// What reading a whole video gave.
+pub(crate) struct Finished<T> {
+    /// What `consume` returned.
+    pub value: T,
+    /// The SHA-256 of the tar stream; it matched the one stored in the video.
+    pub sha256: [u8; HASH_LEN],
+    /// The signer, when the video is signed (the signature was checked).
+    pub signer: Option<Signer>,
+}
+
 /// Read a whole video from `source`, hand its tar stream to `consume`, and
-/// check the SHA-256 that ends the body.
+/// check the SHA-256 that ends the body (and the signature after it, if any).
 ///
-/// `unlock` is asked for the key once the header is known; it returns `None`
-/// for a video that is not encrypted. The first encrypted chunk is opened
-/// before `consume` is called, so a wrong key is reported before `consume`
-/// has done anything. `check_stage`, if given, is announced when the final
-/// hash is compared.
-///
-/// Returns what `consume` returned, the SHA-256 of the tar stream, and the header.
+/// `unlock` is asked for the key once the header and the recipient stanzas
+/// are known; it returns `None` for a video that is not encrypted. The first
+/// encrypted chunk is opened before `consume` is called, so a wrong key is
+/// reported before `consume` has done anything. `check_stage`, if given, is
+/// announced when the final hash is compared.
 pub(crate) fn read_video<S: FrameSource, T>(
     source: &mut S,
     resolution: Resolution,
     ctx: &Ctx,
     check_stage: Option<Stage>,
-    unlock: impl FnOnce(&Header, &[u8; HEADER_LEN]) -> Result<Option<Key>, AtvError>,
+    unlock: impl FnOnce(&Header, &[u8; HEADER_LEN], &[u8]) -> Result<Option<Key>, AtvError>,
     consume: impl FnOnce(&mut dyn Read) -> Result<T, AtvError>,
-) -> Result<(T, [u8; HASH_LEN], Header), AtvError> {
+) -> Result<Finished<T>, AtvError> {
     let (mut frames, header, raw) = FrameReader::open(source, resolution, ctx)?;
-    let key = unlock(&header, &raw)?;
+    // Recipient stanzas come right after the header frames, before the sealed body.
+    let mut stanzas = vec![0u8; usize::from(header.recipients) * STANZA_LEN];
+    frames.read_exact(&mut stanzas).map_err(|error| {
+        if error.kind() == io::ErrorKind::UnexpectedEof {
+            ctx.resolve(AtvError::Truncated)
+        } else {
+            ctx.resolve(error.into())
+        }
+    })?;
+    let key = unlock(&header, &raw, &stanzas)?;
     let mut body: Box<dyn Read + '_> = match (&key, header.encrypted) {
         (Some(key), true) => Box::new(OpenReader::open(&mut frames, key, &header, &raw, ctx)?),
         (None, false) => Box::new(&mut frames),
@@ -198,7 +217,8 @@ pub(crate) fn read_video<S: FrameSource, T>(
     };
 
     // The body is the packed data followed by the SHA-256 of the tar stream.
-    let mut trailer = TrailerReader::new(&mut body);
+    let signature_len = if header.signed { SIGNATURE_LEN } else { 0 };
+    let mut trailer = TrailerReader::new(&mut body, HASH_LEN + signature_len);
     let (value, actual) = {
         let packed: Box<dyn Read + '_> = if header.compressed {
             let mut zstd = zstd::stream::read::Decoder::new(&mut trailer)?;
@@ -219,10 +239,20 @@ pub(crate) fn read_video<S: FrameSource, T>(
         ctx.set_stage(stage);
     }
     let stored = trailer.trailer().ok_or(AtvError::IntegrityFailed)?;
-    if stored != actual {
+    let (stored_hash, signature) = stored.split_at(HASH_LEN);
+    if stored_hash != actual {
         return Err(AtvError::IntegrityFailed);
     }
-    Ok((value, actual, header))
+    let signer = if header.signed {
+        Some(identity::verify(signature, &raw, &actual)?)
+    } else {
+        None
+    };
+    Ok(Finished {
+        value,
+        sha256: actual,
+        signer,
+    })
 }
 
 /// Read a whole video from `source` and restore its files into `output_dir`.
@@ -231,15 +261,20 @@ pub(crate) fn restore<S: FrameSource>(
     resolution: Resolution,
     output_dir: &Path,
     protection: Option<&Protection>,
+    identity: Option<&Identity>,
     ctx: &Ctx,
 ) -> Result<DecodeReport, AtvError> {
-    let ((staging, extracted), sha256, _header) = read_video(
+    let done = read_video(
         source,
         resolution,
         ctx,
         Some(Stage::CheckingIntegrity),
-        |header, _raw| {
-            if header.encrypted {
+        |header, raw, stanzas| {
+            if header.recipients > 0 {
+                let identity = identity.ok_or(AtvError::IdentityRequired)?;
+                let file_key = identity::open_with(identity, stanzas, raw)?;
+                crypto::key_from_file_key(&file_key, header).map(Some)
+            } else if header.encrypted {
                 crypto::unlock(protection, header).map(Some)
             } else {
                 Ok(None)
@@ -251,6 +286,8 @@ pub(crate) fn restore<S: FrameSource>(
             Ok((staging, extracted))
         },
     )?;
+    let (staging, extracted) = done.value;
+    let sha256 = done.sha256;
 
     let moved = staging.commit(output_dir)?;
     let files = extracted
@@ -273,6 +310,7 @@ pub(crate) fn restore<S: FrameSource>(
         sha256,
         repaired_bytes: ctx.repaired_bytes(),
         skipped_entries: extracted.skipped,
+        signer: done.signer,
     })
 }
 
@@ -332,6 +370,9 @@ pub fn probe(video: &Path, tools: &FfmpegTools) -> Result<VideoInfo, AtvError> {
         encrypted: header.encrypted,
         needs_password: header.password_used,
         needs_key_file: header.key_file_used,
+        needs_identity: header.recipients > 0,
+        recipients: header.recipients,
+        signed: header.signed,
         codec: stream.codec,
         seconds: stream.seconds,
         frames: stream.frames,
@@ -345,7 +386,7 @@ mod tests {
 
     use super::*;
     use crate::crypto::{CHUNK_LEN, TAG_LEN, generate_key_file};
-    use crate::encode::{verify, write_video};
+    use crate::encode::{People, lock_video, verify, write_video};
     use crate::format::block::{self, BLOCK_HEADER_LEN};
     use crate::format::{Layout, grid};
     use crate::frames::tests::{MemorySink, MemorySource};
@@ -412,6 +453,7 @@ mod tests {
                 &header,
                 &raw,
                 key.as_ref(),
+                &People::default(),
                 RES,
                 crate::encode::ZSTD_LEVEL,
                 ctx,
@@ -434,7 +476,8 @@ mod tests {
     ) -> Result<DecodeReport, AtvError> {
         with_ctx(|ctx| {
             let mut source = MemorySource::new(frames);
-            restore(&mut source, RES, out, protection, ctx).map_err(|error| ctx.resolve(error))
+            restore(&mut source, RES, out, protection, None, ctx)
+                .map_err(|error| ctx.resolve(error))
         })
     }
 
@@ -1326,5 +1369,313 @@ mod tests {
             text(renamed(&PathBuf::from(expected(&["other", "x"])), &moved)),
             expected(&["other", "x"])
         );
+    }
+
+    // ---------------------------------------------------------------- people (spec 6.5)
+
+    use std::io::Write as _;
+
+    use crate::crypto::SealWriter;
+    use crate::identity::{
+        self as ids, Identity, PublicIdentity, generate_identity, read_identity,
+    };
+
+    fn new_identity(dir: &Path, name: &str) -> (Identity, PublicIdentity) {
+        let path = dir.join(format!("{name}.atvid"));
+        let public = generate_identity(&path, name).unwrap();
+        (read_identity(&path).unwrap(), public)
+    }
+
+    /// Encode in memory for people and/or with a signature.
+    fn encode_for_people(
+        inputs: &[PathBuf],
+        mode: Mode,
+        recipients: &[PublicIdentity],
+        protection: Option<&Protection>,
+        signer: Option<&Identity>,
+    ) -> Encoded {
+        with_ctx(|ctx| {
+            let plan = archive::plan(inputs, ctx).unwrap();
+            let mut header = Header::plain(mode);
+            header.compressed = true;
+            let (key, file_key) =
+                lock_video(protection, recipients, signer.is_some(), &mut header).unwrap();
+            let raw = header.to_bytes();
+            let stanzas = match &file_key {
+                Some(file_key) => ids::seal_for(recipients, file_key, &raw).unwrap(),
+                None => Vec::new(),
+            };
+            let people = People {
+                stanzas: &stanzas,
+                signer,
+            };
+            let mut sink = MemorySink::default();
+            let (sha256, _) = write_video(
+                &plan,
+                &header,
+                &raw,
+                key.as_ref(),
+                &people,
+                RES,
+                crate::encode::ZSTD_LEVEL,
+                ctx,
+                &mut sink,
+            )
+            .unwrap();
+            Encoded {
+                frames: sink.frames,
+                raw,
+                key,
+                sha256,
+            }
+        })
+    }
+
+    fn decode_as(
+        frames: Vec<Vec<u8>>,
+        out: &Path,
+        protection: Option<&Protection>,
+        identity: Option<&Identity>,
+    ) -> Result<DecodeReport, AtvError> {
+        with_ctx(|ctx| {
+            let mut source = MemorySource::new(frames);
+            restore(&mut source, RES, out, protection, identity, ctx)
+                .map_err(|error| ctx.resolve(error))
+        })
+    }
+
+    #[test]
+    fn a_video_locked_for_two_people_opens_for_each_of_them_and_for_nobody_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let inputs = sample_inputs(dir.path());
+        let (alice, alice_public) = new_identity(dir.path(), "Alice");
+        let (bob, bob_public) = new_identity(dir.path(), "Bob");
+        let (carol, _) = new_identity(dir.path(), "Carol");
+
+        for mode in [Mode::Lossless, ROBUST_MODES[0]] {
+            let encoded = encode_for_people(
+                &inputs,
+                mode,
+                &[alice_public.clone(), bob_public.clone()],
+                None,
+                None,
+            );
+            let (header, _) = {
+                let mut source = MemorySource::new(encoded.frames.clone());
+                with_ctx(|ctx| {
+                    let (_, header, raw) = FrameReader::open(&mut source, RES, ctx).unwrap();
+                    (header, raw)
+                })
+            };
+            assert_eq!(header.version, 4);
+            assert_eq!(header.recipients, 2);
+            assert!(header.encrypted && !header.password_used && !header.key_file_used);
+
+            for (who, identity) in [("alice", &alice), ("bob", &bob)] {
+                let out = dir.path().join(format!("out-{who}-{}", mode.extension()));
+                let report = decode_as(encoded.frames.clone(), &out, None, Some(identity)).unwrap();
+                assert!(report.signer.is_none());
+                assert_sample_restored(&out);
+            }
+
+            // Not locked for Carol, and no identity at all.
+            let out = dir.path().join(format!("out-carol-{}", mode.extension()));
+            assert!(matches!(
+                decode_as(encoded.frames.clone(), &out, None, Some(&carol)),
+                Err(AtvError::NotARecipient)
+            ));
+            assert!(matches!(
+                decode_as(encoded.frames.clone(), &out, None, None),
+                Err(AtvError::IdentityRequired)
+            ));
+            // A password does not help either.
+            let password = Protection {
+                password: Some("Copper-Lantern-8314".into()),
+                key_file: None,
+            };
+            assert!(matches!(
+                decode_as(encoded.frames.clone(), &out, Some(&password), None),
+                Err(AtvError::IdentityRequired)
+            ));
+            assert!(!out.exists(), "nothing is restored for a refused identity");
+
+            // The video reads back the way verify-after-encode reads it.
+            verify_in_memory(&encoded, encoded.frames.clone()).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_signed_video_names_its_signer_to_whoever_can_open_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let inputs = sample_inputs(dir.path());
+        let (alice, alice_public) = new_identity(dir.path(), "Alice");
+        let (bob, bob_public) = new_identity(dir.path(), "Bob");
+
+        // Locked for Bob, signed by Alice.
+        let encoded = encode_for_people(
+            &inputs,
+            Mode::Lossless,
+            std::slice::from_ref(&bob_public),
+            None,
+            Some(&alice),
+        );
+        let out = dir.path().join("out");
+        let report = decode_as(encoded.frames.clone(), &out, None, Some(&bob)).unwrap();
+        assert_sample_restored(&out);
+        let signer = report.signer.expect("the video is signed");
+        assert_eq!(signer.name, "Alice");
+        assert_eq!(signer.fingerprint, alice_public.fingerprint());
+        assert_eq!(signer.public, alice_public);
+        verify_in_memory(&encoded, encoded.frames.clone()).unwrap();
+
+        // A password-locked video can be signed too.
+        let password = Protection {
+            password: Some("Copper-Lantern-8314".into()),
+            key_file: None,
+        };
+        let encoded =
+            encode_for_people(&inputs, Mode::Lossless, &[], Some(&password), Some(&alice));
+        let out = dir.path().join("out-password");
+        let report = decode_as(encoded.frames.clone(), &out, Some(&password), None).unwrap();
+        assert_eq!(report.signer.unwrap().name, "Alice");
+    }
+
+    #[test]
+    fn signing_and_locking_rules_are_enforced() {
+        let dir = tempfile::tempdir().unwrap();
+        let (alice, alice_public) = new_identity(dir.path(), "Alice");
+        let password = Protection {
+            password: Some("Copper-Lantern-8314".into()),
+            key_file: None,
+        };
+
+        let mut header = Header::plain(Mode::Lossless);
+        // A signature needs a lock around it.
+        assert!(matches!(
+            lock_video(None, &[], true, &mut header),
+            Err(AtvError::InvalidInput { .. })
+        ));
+        // People or a password, not both.
+        let mut header = Header::plain(Mode::Lossless);
+        assert!(matches!(
+            lock_video(
+                Some(&password),
+                std::slice::from_ref(&alice_public),
+                false,
+                &mut header
+            ),
+            Err(AtvError::InvalidInput { .. })
+        ));
+        // At most 64 recipients.
+        let mut header = Header::plain(Mode::Lossless);
+        let crowd = vec![alice_public.clone(); ids::MAX_RECIPIENTS + 1];
+        assert!(matches!(
+            lock_video(None, &crowd, false, &mut header),
+            Err(AtvError::InvalidInput { .. })
+        ));
+        let _ = alice;
+    }
+
+    #[test]
+    fn a_forged_or_misplaced_signature_stops_the_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let inputs = sample_inputs(dir.path());
+        let (alice, _) = new_identity(dir.path(), "Alice");
+        let (bob, bob_public) = new_identity(dir.path(), "Bob");
+
+        // Build the video by hand so the signature can be spoiled before it is sealed.
+        for spoil in [Spoil::FlipLastByte, Spoil::WrongHash] {
+            let frames = with_ctx(|ctx| {
+                let plan = archive::plan(&inputs, ctx).unwrap();
+                let mut header = Header::plain(Mode::Lossless);
+                header.compressed = false;
+                let (key, file_key) =
+                    lock_video(None, std::slice::from_ref(&bob_public), true, &mut header).unwrap();
+                let key = key.unwrap();
+                let raw = header.to_bytes();
+                let stanzas =
+                    ids::seal_for(std::slice::from_ref(&bob_public), &file_key.unwrap(), &raw)
+                        .unwrap();
+                let mut sink = MemorySink::default();
+                {
+                    let mut frames = crate::frames::FrameWriter::new(
+                        &mut sink,
+                        RES,
+                        &header.mode,
+                        header.version,
+                        ctx,
+                    );
+                    frames.write_header(&raw, RES).unwrap();
+                    frames.write_all(&stanzas).unwrap();
+                    let sealer = SealWriter::new(&mut frames, &key, &header, &raw).unwrap();
+                    let hashing =
+                        archive::write_tar(&plan, crate::stream::HashingWriter::new(sealer), ctx)
+                            .unwrap();
+                    let (sha256, mut sealer) = hashing.finish();
+                    sealer.write_all(&sha256).unwrap();
+                    let signed_hash = match spoil {
+                        Spoil::WrongHash => [7u8; 32],
+                        Spoil::FlipLastByte => sha256,
+                    };
+                    let mut block = ids::sign(&alice, &raw, &signed_hash).unwrap();
+                    if matches!(spoil, Spoil::FlipLastByte) {
+                        *block.last_mut().unwrap() ^= 1;
+                    }
+                    sealer.write_all(&block).unwrap();
+                    sealer.finish().unwrap();
+                    frames.finish().unwrap();
+                }
+                sink.frames
+            });
+            let out = dir.path().join("out");
+            let result = decode_as(frames, &out, None, Some(&bob));
+            assert!(matches!(result, Err(AtvError::BadSignature)), "{result:?}");
+            assert!(!out.exists(), "a bad signature leaves nothing behind");
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum Spoil {
+        FlipLastByte,
+        WrongHash,
+    }
+
+    #[test]
+    fn a_damaged_stanza_means_the_video_is_not_for_you() {
+        let dir = tempfile::tempdir().unwrap();
+        let inputs = sample_inputs(dir.path());
+        let (bob, bob_public) = new_identity(dir.path(), "Bob");
+        let encoded = encode_for_people(
+            &inputs,
+            Mode::Lossless,
+            std::slice::from_ref(&bob_public),
+            None,
+            None,
+        );
+        // The stanza starts at the first data frame's first payload byte.
+        let mut frames = encoded.frames.clone();
+        let data_frame = HEADER_FRAMES as usize;
+        tamper(&mut frames[data_frame], 100);
+        let out = dir.path().join("out");
+        let result = decode_as(frames, &out, None, Some(&bob));
+        assert!(matches!(result, Err(AtvError::NotARecipient)), "{result:?}");
+    }
+
+    #[test]
+    fn a_video_cut_off_inside_its_stanzas_is_reported_as_truncated() {
+        let dir = tempfile::tempdir().unwrap();
+        let inputs = sample_inputs(dir.path());
+        let (bob, bob_public) = new_identity(dir.path(), "Bob");
+        let encoded = encode_for_people(
+            &inputs,
+            Mode::Lossless,
+            std::slice::from_ref(&bob_public),
+            None,
+            None,
+        );
+        let frames = encoded.frames[..HEADER_FRAMES as usize].to_vec();
+        let out = dir.path().join("out");
+        let result = decode_as(frames, &out, None, Some(&bob));
+        assert!(matches!(result, Err(AtvError::Truncated)), "{result:?}");
     }
 }

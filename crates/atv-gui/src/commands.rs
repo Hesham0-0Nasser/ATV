@@ -133,6 +133,8 @@ pub struct SettingsView {
     output_folder_friendly: String,
     ffmpeg_path_saved: bool,
     setup_done: bool,
+    /// The person's identity, when they have set one up and the file is readable.
+    identity: Option<IdentityView>,
 }
 
 fn settings_view(settings: &Settings) -> SettingsView {
@@ -152,7 +154,164 @@ fn settings_view(settings: &Settings) -> SettingsView {
         output_folder_friendly: files::friendly_folder(&folder),
         ffmpeg_path_saved: settings.ffmpeg_path.is_some(),
         setup_done: settings.setup_done,
+        identity: settings
+            .identity_path
+            .as_deref()
+            .and_then(|path| identity_view(path).ok()),
     }
+}
+
+/// An identity as the page shows it: a name and a fingerprint, never a secret.
+#[derive(Clone, Serialize)]
+pub struct IdentityView {
+    name: String,
+    fingerprint: String,
+    path: String,
+}
+
+fn identity_view(path: &Path) -> Result<IdentityView, AtvError> {
+    let public = atv_core::read_identity(path)?.public()?;
+    Ok(IdentityView {
+        name: public.name().to_string(),
+        fingerprint: public.fingerprint(),
+        path: path_text(path),
+    })
+}
+
+/// Remember which identity file is the person's own.
+fn remember_identity(state: &Shared, path: Option<PathBuf>) {
+    lock(&state.settings).identity_path = path;
+    state.save_settings();
+}
+
+/// Make a new identity: ask where to keep the file, then create it. The file
+/// holds the secret and is never replaced (spec 6.5).
+#[tauri::command]
+pub async fn create_identity(app: AppHandle, name: String) -> Result<Option<IdentityView>, String> {
+    let picked = blocking(move || {
+        let start = directories::UserDirs::new()
+            .and_then(|dirs| dirs.document_dir().map(Path::to_path_buf))
+            .unwrap_or_else(|| lock(&app.state::<Shared>().settings).output_folder());
+        app.dialog()
+            .file()
+            .set_title("Save your new identity file (keep it private)")
+            .set_directory(start)
+            .set_file_name("ATV identity.atvid")
+            .add_filter("ATV identity", &["atvid"])
+            .blocking_save_file()
+            .and_then(|path| path.into_path().ok())
+    })
+    .await?;
+    let Some(path) = picked else { return Ok(None) };
+    let path = if path.extension().is_none() {
+        path.with_extension("atvid")
+    } else {
+        path
+    };
+    atv_core::generate_identity(&path, &name)
+        .map_err(|error| messages::capitalise(&error.to_string()))?;
+    Ok(Some(finish_identity(path)?))
+}
+
+fn finish_identity(path: PathBuf) -> Result<IdentityView, String> {
+    identity_view(&path).map_err(|error| messages::capitalise(&error.to_string()))
+}
+
+#[tauri::command]
+pub async fn choose_identity(app: AppHandle) -> Result<Option<IdentityView>, String> {
+    let handle = app.clone();
+    let picked = blocking(move || {
+        handle
+            .dialog()
+            .file()
+            .set_title("Choose your identity file")
+            .add_filter("ATV identity", &["atvid"])
+            .add_filter("All files", &["*"])
+            .blocking_pick_file()
+            .and_then(|path| path.into_path().ok())
+    })
+    .await?;
+    let Some(path) = picked else { return Ok(None) };
+    let view = finish_identity(path.clone())?;
+    remember_identity(&app.state::<Shared>(), Some(path));
+    Ok(Some(view))
+}
+
+/// Stop using the identity file. The file itself is left alone.
+#[tauri::command]
+pub fn forget_identity(state: State<'_, Shared>) -> SettingsView {
+    remember_identity(&state, None);
+    let settings = lock(&state.settings);
+    settings_view(&settings)
+}
+
+/// Save the public part of the person's identity, to send to people who want
+/// to lock videos for them.
+#[tauri::command]
+pub async fn export_public_identity(app: AppHandle) -> Result<Option<String>, String> {
+    blocking(move || {
+        let path = lock(&app.state::<Shared>().settings)
+            .identity_path
+            .clone()
+            .ok_or_else(|| "Set up your identity first.".to_string())?;
+        let public = atv_core::read_identity(&path)
+            .and_then(|identity| identity.public())
+            .map_err(|error| messages::capitalise(&error.to_string()))?;
+        let start = directories::UserDirs::new()
+            .and_then(|dirs| dirs.document_dir().map(Path::to_path_buf))
+            .unwrap_or_else(|| lock(&app.state::<Shared>().settings).output_folder());
+        let Some(target) = app
+            .dialog()
+            .file()
+            .set_title("Save your public file (safe to share)")
+            .set_directory(start)
+            .set_file_name(format!("{}.atvpub", public.name()))
+            .add_filter("ATV public identity", &["atvpub"])
+            .blocking_save_file()
+            .and_then(|path| path.into_path().ok())
+        else {
+            return Ok(None);
+        };
+        let target = if target.extension().is_none() {
+            target.with_extension("atvpub")
+        } else {
+            target
+        };
+        atv_core::write_public_identity(&target, &public)
+            .map_err(|error| messages::capitalise(&error.to_string()))?;
+        Ok(Some(files::display_name(&target)))
+    })
+    .await?
+}
+
+/// A person a video can be locked for.
+#[derive(Serialize)]
+pub struct RecipientView {
+    name: String,
+    fingerprint: String,
+    path: String,
+}
+
+#[tauri::command]
+pub async fn choose_recipient(app: AppHandle) -> Result<Option<RecipientView>, String> {
+    let picked = blocking(move || {
+        app.dialog()
+            .file()
+            .set_title("Choose a public file (.atvpub) of the person")
+            .add_filter("ATV public identity", &["atvpub"])
+            .add_filter("All files", &["*"])
+            .blocking_pick_file()
+            .and_then(|path| path.into_path().ok())
+    })
+    .await?;
+    let Some(path) = picked else { return Ok(None) };
+    let public = atv_core::read_public_identity(&path)
+        .map_err(|error| messages::capitalise(&error.to_string()))?;
+    Ok(Some(RecipientView {
+        name: public.name().to_string(),
+        fingerprint: public.fingerprint(),
+        path: path_text(&path),
+    }))
 }
 
 #[derive(Serialize)]
@@ -694,6 +853,16 @@ pub struct EncodeRequest {
     encrypt: bool,
     password: Option<String>,
     key_file: Option<String>,
+    /// Lock the video for people (their `.atvpub` files) instead of with a
+    /// password or key file.
+    #[serde(default)]
+    recipients: Vec<String>,
+    /// Also lock it for the person's own identity, so they can open it too.
+    #[serde(default)]
+    include_me: bool,
+    /// Sign the video with the person's own identity.
+    #[serde(default)]
+    sign: bool,
     /// Total size of the inputs as measured on the page, for History.
     input_bytes: u64,
 }
@@ -715,13 +884,44 @@ pub fn start_encode(
     })?;
     let mode = messages::mode_from(&request.mode, request.cell, request.parity);
     let resolution = messages::resolution_from(&request.resolution);
-    let protection = request.encrypt.then(|| Protection {
+    let for_people = request.encrypt && (!request.recipients.is_empty() || request.include_me);
+    let protection = (request.encrypt && !for_people).then(|| Protection {
         password: request
             .password
             .filter(|password| !password.is_empty())
             .map(SecretString::new),
         key_file: request.key_file.map(PathBuf::from),
     });
+    let own_identity = lock(&state.settings).identity_path.clone();
+    let own = |wanted: bool| -> Result<Option<atv_core::Identity>, ErrorView> {
+        if !wanted {
+            return Ok(None);
+        }
+        let path = own_identity.as_deref().ok_or_else(|| {
+            messages::explain(&AtvError::InvalidInput {
+                message: "set up your identity first".to_string(),
+            })
+        })?;
+        atv_core::read_identity(path)
+            .map(Some)
+            .map_err(|error| messages::explain(&error))
+    };
+    let mut recipients = Vec::new();
+    if for_people {
+        for path in &request.recipients {
+            recipients.push(
+                atv_core::read_public_identity(Path::new(path))
+                    .map_err(|error| messages::explain(&error))?,
+            );
+        }
+        if let Some(me) = own(request.include_me)? {
+            recipients.push(me.public().map_err(|error| messages::explain(&error))?);
+        }
+        // The same person twice would only make the video bigger.
+        let mut seen = std::collections::BTreeSet::new();
+        recipients.retain(|public| seen.insert(public.fingerprint()));
+    }
+    let sign_with = own(request.encrypt && request.sign)?;
     let output = PathBuf::from(&request.output);
     let options = EncodeOptions {
         inputs: request.inputs.iter().map(PathBuf::from).collect(),
@@ -731,6 +931,8 @@ pub fn start_encode(
         compress: request.compress,
         smallest: request.compress && request.smallest,
         protection,
+        recipients,
+        sign_with,
         verify: request.verify,
         keep_unverified: false,
         frame_rate: matches!(mode, Mode::Robust { .. })
@@ -812,6 +1014,13 @@ pub struct RestoredItem {
     size: String,
 }
 
+/// The signer of a restored video, as the page shows it.
+#[derive(Clone, Serialize)]
+struct SignerView {
+    name: String,
+    fingerprint: String,
+}
+
 /// How a job ended, as the page needs it.
 #[derive(Clone, Serialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
@@ -824,6 +1033,8 @@ enum Finished {
         size: String,
         details: String,
         verified: bool,
+        /// What to remember to open the video later (empty when not encrypted).
+        keep_note: String,
     },
     DecodeDone {
         items: Vec<RestoredItem>,
@@ -831,6 +1042,8 @@ enum Finished {
         summary: String,
         repaired: String,
         reveal: String,
+        /// Who signed the video, when it is signed (the signature was checked).
+        signer: Option<SignerView>,
     },
     Cancelled {
         encoding: bool,
@@ -839,6 +1052,25 @@ enum Finished {
         encoding: bool,
         error: ErrorView,
     },
+}
+
+/// The reminder on the "video created" screen: what is needed to open it.
+fn keep_note(report: &EncodeReport) -> String {
+    let signed = if report.signed {
+        " It carries your signature."
+    } else {
+        ""
+    };
+    if report.recipients > 0 {
+        format!(
+            "Only {} can open this video, each with their own identity file.{signed}",
+            text::plural(u64::from(report.recipients), "person")
+        )
+    } else if report.encrypted {
+        format!("Keep the password or key file: without it the files cannot be recovered.{signed}")
+    } else {
+        String::new()
+    }
 }
 
 fn encode_finished(
@@ -870,6 +1102,7 @@ fn encode_finished(
                     }
                 ),
                 verified: report.verified,
+                keep_note: keep_note(&report),
             };
             (finished, Some(entry))
         }
@@ -946,6 +1179,10 @@ pub struct VideoView {
     compressed: bool,
     needs_password: bool,
     needs_key_file: bool,
+    /// Locked for specific people: opens with an identity file.
+    needs_identity: bool,
+    recipients: u8,
+    signed: bool,
     preview: Option<PreviewData>,
     /// Set when a site resized the video: `1280 × 720`.
     resized: Option<String>,
@@ -997,6 +1234,9 @@ pub async fn probe_video(app: AppHandle, path: String) -> Result<VideoView, Erro
         compressed: info.compressed,
         needs_password: info.needs_password,
         needs_key_file: info.needs_key_file,
+        needs_identity: info.needs_identity,
+        recipients: info.recipients,
+        signed: info.signed,
         preview: info.preview.as_ref().map(PreviewData::from),
         resized: info
             .resized_from
@@ -1054,6 +1294,9 @@ pub struct DecodeRequest {
     output_dir: String,
     password: Option<String>,
     key_file: Option<String>,
+    /// The identity file (.atvid) for a video locked for people.
+    #[serde(default)]
+    identity: Option<String>,
     /// From the probe, for History and the stage list.
     resolution: String,
     mode: String,
@@ -1081,11 +1324,18 @@ pub fn start_decode(
             .map(SecretString::new),
         key_file: request.key_file.map(PathBuf::from),
     });
+    let identity = request
+        .identity
+        .as_deref()
+        .map(|path| atv_core::read_identity(Path::new(path)))
+        .transpose()
+        .map_err(|error| messages::explain(&error))?;
     let video = PathBuf::from(&request.video);
     let options = DecodeOptions {
         video: video.clone(),
         output_dir: PathBuf::from(&request.output_dir),
         protection,
+        identity,
         tools,
     };
     let entry = Entry {
@@ -1164,6 +1414,10 @@ fn decode_finished(
                     (true, count) => format!("{} repaired", text::plural(count, "damaged byte")),
                 },
                 reveal: entry.path.as_deref().map(path_text).unwrap_or_default(),
+                signer: report.signer.as_ref().map(|signer| SignerView {
+                    name: signer.name.clone(),
+                    fingerprint: signer.fingerprint.clone(),
+                }),
             };
             (finished, Some(entry))
         }
@@ -1179,7 +1433,13 @@ fn decode_finished(
                 view.recoverable = Some((*frame as f32 / total as f32).clamp(0.0, 1.0));
             }
             // A wrong or missing password is a retry, not a job for History.
-            let record = !matches!(error, AtvError::WrongKey | AtvError::KeyRequired { .. });
+            let record = !matches!(
+                error,
+                AtvError::WrongKey
+                    | AtvError::KeyRequired { .. }
+                    | AtvError::IdentityRequired
+                    | AtvError::NotARecipient
+            );
             entry.outcome = Outcome::Failed;
             (
                 Finished::Failed {

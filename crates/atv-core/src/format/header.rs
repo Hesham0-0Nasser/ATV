@@ -23,6 +23,12 @@ pub(crate) const VERSION_2: u8 = 2;
 /// 15 frames with version 2's frame tags (spec 5.4b). Written for every
 /// Robust video; versions 1 and 2 are still read.
 pub(crate) const VERSION_3: u8 = 3;
+/// Format version 4 (owner's decision, 5 Dec 2026): version 3's rules (and
+/// version 1's for Lossless) plus identities: the video is locked for people
+/// (recipient stanzas before the sealed stream) and/or signed (a signature
+/// block after the hash). Written only when one of those is used, so older
+/// ATV builds say "made by a newer version" instead of failing oddly (spec 6.5).
+pub(crate) const VERSION_4: u8 = 4;
 
 const MAGIC: [u8; 4] = *b"ATV1";
 
@@ -30,17 +36,23 @@ const FLAG_COMPRESSED: u8 = 1 << 0;
 const FLAG_ENCRYPTED: u8 = 1 << 1;
 const FLAG_PASSWORD: u8 = 1 << 2;
 const FLAG_KEY_FILE: u8 = 1 << 3;
+const FLAG_RECIPIENTS: u8 = 1 << 4;
+const FLAG_SIGNED: u8 = 1 << 5;
 
 /// Everything the header record says.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Header {
-    /// 1, 2 or 3; see [`VERSION_1`], [`VERSION_2`] and [`VERSION_3`].
+    /// 1 to 4; see [`VERSION_1`] to [`VERSION_4`].
     pub version: u8,
     pub mode: Mode,
     pub compressed: bool,
     pub encrypted: bool,
     pub password_used: bool,
     pub key_file_used: bool,
+    /// How many people the video is locked for (recipient stanzas), 0 for none.
+    pub recipients: u8,
+    /// The body ends with a signature block (spec 6.5).
+    pub signed: bool,
     /// Argon2 memory in KiB, iterations and parallelism. All zero without a password.
     pub argon_memory_kib: u32,
     pub argon_iterations: u32,
@@ -64,6 +76,8 @@ impl Header {
             encrypted: false,
             password_used: false,
             key_file_used: false,
+            recipients: 0,
+            signed: false,
             argon_memory_kib: 0,
             argon_iterations: 0,
             argon_parallelism: 0,
@@ -96,9 +110,16 @@ impl Header {
         if self.key_file_used {
             flags |= FLAG_KEY_FILE;
         }
+        if self.recipients > 0 {
+            flags |= FLAG_RECIPIENTS;
+        }
+        if self.signed {
+            flags |= FLAG_SIGNED;
+        }
         raw[7] = flags;
         raw[8] = parity;
-        // 9..12 reserved
+        raw[9] = self.recipients;
+        // 10..12 reserved
         raw[12..16].copy_from_slice(&self.argon_memory_kib.to_le_bytes());
         raw[16..20].copy_from_slice(&self.argon_iterations.to_le_bytes());
         raw[20..24].copy_from_slice(&self.argon_parallelism.to_le_bytes());
@@ -117,7 +138,7 @@ impl Header {
             return Err(AtvError::NotAtvVideo);
         }
         let version = raw[4];
-        if !(VERSION_1..=VERSION_3).contains(&version) {
+        if !(VERSION_1..=VERSION_4).contains(&version) {
             return Err(AtvError::UnsupportedVersion { version });
         }
         let parity = raw[8];
@@ -133,16 +154,25 @@ impl Header {
             },
             _ => return Err(AtvError::NotAtvVideo),
         };
-        // Versions 2 and 3 change only Robust repair.
-        if version >= VERSION_2 && mode == Mode::Lossless {
+        // Versions 2 and 3 change only Robust repair; version 4 adds
+        // identities to either mode.
+        if (version == VERSION_2 || version == VERSION_3) && mode == Mode::Lossless {
             return Err(AtvError::NotAtvVideo);
         }
         let flags = raw[7];
         let encrypted = flags & FLAG_ENCRYPTED != 0;
         let password_used = flags & FLAG_PASSWORD != 0;
         let key_file_used = flags & FLAG_KEY_FILE != 0;
+        let recipients = raw[9];
+        let signed = flags & FLAG_SIGNED != 0;
+        // The count and its flag agree, and identities only come with version 4.
+        if (flags & FLAG_RECIPIENTS != 0) != (recipients > 0)
+            || ((recipients > 0 || signed) != (version == VERSION_4))
+        {
+            return Err(AtvError::NotAtvVideo);
+        }
         // An encrypted video needs at least one secret, a plain one has none.
-        if encrypted != (password_used || key_file_used) {
+        if encrypted != (password_used || key_file_used || recipients > 0) {
             return Err(AtvError::NotAtvVideo);
         }
         let mut salt = [0u8; 16];
@@ -156,6 +186,8 @@ impl Header {
             encrypted,
             password_used,
             key_file_used,
+            recipients,
+            signed,
             argon_memory_kib: le_u32(&raw[12..16]),
             argon_iterations: le_u32(&raw[16..20]),
             argon_parallelism: le_u32(&raw[20..24]),
@@ -265,6 +297,8 @@ mod tests {
             encrypted: true,
             password_used: true,
             key_file_used: false,
+            recipients: 0,
+            signed: false,
             argon_memory_kib: 65_536,
             argon_iterations: 3,
             argon_parallelism: 4,
@@ -330,11 +364,61 @@ mod tests {
     #[test]
     fn a_newer_version_is_reported_as_such() {
         let mut raw = sample().to_bytes();
-        raw[4] = 4;
+        raw[4] = 5;
         reseal(&mut raw);
         assert!(matches!(
             Header::from_bytes(&raw),
-            Err(AtvError::UnsupportedVersion { version: 4 })
+            Err(AtvError::UnsupportedVersion { version: 5 })
+        ));
+    }
+
+    #[test]
+    fn version_4_carries_recipients_and_a_signature() {
+        for mode in [
+            Mode::Lossless,
+            Mode::Robust {
+                cell: Cell::C4,
+                parity: 32,
+            },
+        ] {
+            let mut header = Header::plain(mode);
+            header.version = VERSION_4;
+            header.encrypted = true;
+            header.recipients = 3;
+            header.signed = true;
+            header.salt = [7; 16];
+            let raw = header.to_bytes();
+            assert_eq!(raw[9], 3);
+            assert_eq!(
+                raw[7] & (FLAG_RECIPIENTS | FLAG_SIGNED),
+                FLAG_RECIPIENTS | FLAG_SIGNED
+            );
+            assert_eq!(Header::from_bytes(&raw).unwrap(), header);
+        }
+        // Identities without version 4, or version 4 without identities, are not ATV's.
+        let mut header = Header::plain(Mode::Lossless);
+        header.signed = true;
+        assert!(matches!(
+            Header::from_bytes(&header.to_bytes()),
+            Err(AtvError::NotAtvVideo)
+        ));
+        let mut header = Header::plain(Mode::Lossless);
+        header.version = VERSION_4;
+        assert!(matches!(
+            Header::from_bytes(&header.to_bytes()),
+            Err(AtvError::NotAtvVideo)
+        ));
+        // A recipient count without its flag is refused too.
+        let mut header = Header::plain(Mode::Lossless);
+        header.version = VERSION_4;
+        header.encrypted = true;
+        header.recipients = 1;
+        let mut raw = header.to_bytes();
+        raw[7] &= !FLAG_RECIPIENTS;
+        reseal(&mut raw);
+        assert!(matches!(
+            Header::from_bytes(&raw),
+            Err(AtvError::NotAtvVideo)
         ));
     }
 

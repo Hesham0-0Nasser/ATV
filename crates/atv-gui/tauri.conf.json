@@ -1,7 +1,7 @@
 {
   "productName": "ATV",
   "mainBinaryName": "AnythingToVideo",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "identifier": "app.atv.desktop",
   "build": {
     "frontendDist": "web"

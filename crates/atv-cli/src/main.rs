@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use atv_core::{
     AtvError, CancelToken, Cell, DecodeOptions, EncodeOptions, Event, FfmpegTools, Mode,
-    Protection, Resolution, SecretString, Stage, VideoInfo,
+    Protection, Resolution, SecretString, Stage, VideoInfo, write_public_identity,
 };
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
@@ -47,6 +47,39 @@ enum Command {
     /// Create a new key file for locking videos
     Keygen {
         /// Where to write the key file (for example my.atvkey)
+        path: PathBuf,
+    },
+    /// Identities: lock videos for specific people and sign them
+    /// (post-quantum, see docs/project-spec.md 6.5)
+    Identity {
+        #[command(subcommand)]
+        action: IdentityCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum IdentityCommand {
+    /// Create your identity file (.atvid). Keep it private: anyone who has it
+    /// can open videos locked for you and sign as you
+    New {
+        /// Where to write the identity file (for example me.atvid)
+        path: PathBuf,
+        /// The name shown on videos you sign (up to 63 bytes). Anyone can
+        /// choose any name, so people trust the fingerprint
+        #[arg(long)]
+        name: String,
+    },
+    /// Write the public part of an identity (.atvpub). Send it to people who
+    /// want to lock videos for you; it is safe to share
+    Export {
+        /// Your identity file (.atvid)
+        identity: PathBuf,
+        /// Where to write the public file (for example me.atvpub)
+        output: PathBuf,
+    },
+    /// Show the name and fingerprint of an identity file (.atvid or .atvpub)
+    Show {
+        /// The file to look at
         path: PathBuf,
     },
 }
@@ -100,6 +133,18 @@ struct EncodeArgs {
     /// Lock the video with this key file (see `atv keygen`)
     #[arg(long, value_name = "FILE")]
     key_file: Option<PathBuf>,
+    /// Lock the video for this person (their .atvpub file). Repeat for more
+    /// people (up to 64). Add your own .atvpub to be able to open it yourself
+    #[arg(
+        long = "to",
+        value_name = "FILE",
+        conflicts_with_all = ["no_encrypt", "password", "password_stdin", "key_file"]
+    )]
+    to: Vec<PathBuf>,
+    /// Sign the video with your identity file (.atvid). The signature is kept
+    /// inside the encryption, so only people who can open the video see it
+    #[arg(long, value_name = "FILE", conflicts_with = "no_encrypt")]
+    sign: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -115,6 +160,9 @@ struct DecodeArgs {
     /// The key file the video was locked with
     #[arg(long, value_name = "FILE")]
     key_file: Option<PathBuf>,
+    /// Your identity file (.atvid), for a video locked for specific people
+    #[arg(long, value_name = "FILE")]
+    identity: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -218,6 +266,42 @@ fn run(command: Command, cancel: &CancelToken) -> Result<(), AtvError> {
             );
             Ok(())
         }
+        Command::Identity { action } => identity(action),
+    }
+}
+
+fn identity(action: IdentityCommand) -> Result<(), AtvError> {
+    match action {
+        IdentityCommand::New { path, name } => {
+            let public = atv_core::generate_identity(&path, &name)?;
+            println!("Created identity file {}", path.display());
+            println!("  name        {}", public.name());
+            println!("  fingerprint {}", public.fingerprint());
+            println!(
+                "Keep the file private. Anyone who has it can open videos locked for you and sign as you."
+            );
+            println!("Next: atv identity export {} me.atvpub", path.display());
+            Ok(())
+        }
+        IdentityCommand::Export { identity, output } => {
+            let public = atv_core::read_identity(&identity)?.public()?;
+            write_public_identity(&output, &public)?;
+            println!("Wrote {}", output.display());
+            println!("  fingerprint {}", public.fingerprint());
+            println!(
+                "Send this file to people who want to lock videos for you. It is safe to share."
+            );
+            Ok(())
+        }
+        IdentityCommand::Show { path } => {
+            let public = match atv_core::read_public_identity(&path) {
+                Ok(public) => public,
+                Err(_) => atv_core::read_identity(&path)?.public()?,
+            };
+            println!("Name:        {}", public.name());
+            println!("Fingerprint: {}", public.fingerprint());
+            Ok(())
+        }
     }
 }
 
@@ -283,7 +367,17 @@ fn ask_new_password(with_key_file: bool) -> Result<SecretString, AtvError> {
 
 fn encode(args: EncodeArgs, tools: FfmpegTools, cancel: &CancelToken) -> Result<(), AtvError> {
     let mode = args.mode();
-    let protection = if args.no_encrypt {
+    let recipients = args
+        .to
+        .iter()
+        .map(|path| atv_core::read_public_identity(path))
+        .collect::<Result<Vec<_>, _>>()?;
+    let sign_with = args
+        .sign
+        .as_deref()
+        .map(atv_core::read_identity)
+        .transpose()?;
+    let protection = if args.no_encrypt || !recipients.is_empty() {
         None
     } else {
         let password = if args.password_stdin {
@@ -306,6 +400,8 @@ fn encode(args: EncodeArgs, tools: FfmpegTools, cancel: &CancelToken) -> Result<
         compress: !args.no_compress,
         smallest: args.smallest,
         protection,
+        recipients,
+        sign_with,
         verify: !args.no_verify,
         keep_unverified: false,
         frame_rate: args.fps,
@@ -343,7 +439,12 @@ fn encode(args: EncodeArgs, tools: FfmpegTools, cancel: &CancelToken) -> Result<
         plural(report.file_count, "file"),
         human_bytes(report.video_bytes),
     );
+    let people = format!(
+        "encrypted for {}",
+        plural(u64::from(report.recipients), "person")
+    );
     let locked_with = match &options.protection {
+        None if report.recipients > 0 => people.as_str(),
         None => "not encrypted",
         Some(Protection {
             password: Some(_),
@@ -367,6 +468,13 @@ fn encode(args: EncodeArgs, tools: FfmpegTools, cancel: &CancelToken) -> Result<
             "not verified"
         },
     );
+    if let Some(identity) = &options.sign_with {
+        println!(
+            "  signed as {} ({})",
+            identity.name(),
+            identity.public()?.fingerprint()
+        );
+    }
     if report.verified && matches!(report.mode, Mode::Robust { .. }) {
         println!(
             "  error correction repaired {} while verifying",
@@ -386,7 +494,13 @@ fn encode(args: EncodeArgs, tools: FfmpegTools, cancel: &CancelToken) -> Result<
 fn decode(args: DecodeArgs, tools: FfmpegTools, cancel: &CancelToken) -> Result<(), AtvError> {
     // Look at the header first, so only the secrets the video needs are asked for.
     let info = atv_core::probe(&args.video, &tools)?;
-    let protection = if info.encrypted {
+    let identity = if info.needs_identity {
+        let path = args.identity.as_deref().ok_or(AtvError::IdentityRequired)?;
+        Some(atv_core::read_identity(path)?)
+    } else {
+        None
+    };
+    let protection = if info.encrypted && !info.needs_identity {
         if info.needs_key_file && args.key_file.is_none() {
             return Err(AtvError::KeyRequired {
                 password: info.needs_password,
@@ -411,6 +525,7 @@ fn decode(args: DecodeArgs, tools: FfmpegTools, cancel: &CancelToken) -> Result<
         video: args.video,
         output_dir: args.output,
         protection,
+        identity,
         tools,
     };
     let mut progress = ProgressLine::new();
@@ -429,6 +544,12 @@ fn decode(args: DecodeArgs, tools: FfmpegTools, cancel: &CancelToken) -> Result<
         println!("  {}", Path::new(name).display());
     }
     println!("Integrity confirmed (SHA-256 {})", hex(&report.sha256));
+    if let Some(signer) = &report.signer {
+        println!("Signed by {} ({})", signer.name, signer.fingerprint);
+        println!(
+            "  The signature is valid, but anyone can choose any name: check the fingerprint with the sender."
+        );
+    }
     if report.repaired_bytes > 0 {
         println!(
             "  error correction repaired {}",
@@ -461,13 +582,20 @@ fn print_info(video: &Path, info: &VideoInfo) {
         mode_name(&info.mode, info.format_version)
     );
     let needs = match (info.needs_password, info.needs_key_file) {
-        (true, true) => " (needs the password and the key file)",
-        (true, false) => " (needs the password)",
-        (false, true) => " (needs the key file)",
-        (false, false) => "",
+        (true, true) => " (needs the password and the key file)".to_string(),
+        (true, false) => " (needs the password)".to_string(),
+        (false, true) => " (needs the key file)".to_string(),
+        (false, false) if info.needs_identity => format!(
+            " (locked for {}; needs an identity file)",
+            plural(u64::from(info.recipients), "person")
+        ),
+        (false, false) => String::new(),
     };
     println!("Encrypted:   {}{needs}", yes_no(info.encrypted));
     println!("Compressed:  {}", yes_no(info.compressed));
+    if info.signed {
+        println!("Signed:      yes (who signed is shown once you open it)");
+    }
     if let Some(seconds) = info.seconds {
         let frames = info
             .frames
@@ -530,7 +658,7 @@ fn mode_name(mode: &Mode, version: u8) -> String {
             let side = cell.pixels();
             let strength = if *parity >= 64 { "strong" } else { "standard" };
             let repair = if version >= 3 {
-                format!("{strength} LDPC repair, format 3")
+                format!("{strength} LDPC repair, format {version}")
             } else {
                 format!("{strength} Reed-Solomon repair, {parity} parity bytes, format {version}")
             };

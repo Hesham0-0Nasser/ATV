@@ -6,14 +6,15 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use crate::archive::{self, Plan};
-use crate::crypto::{self, CHUNK_LEN, Key, SealWriter, TAG_LEN};
+use crate::crypto::{self, CHUNK_LEN, Key, Protection, SealWriter, TAG_LEN};
 use crate::decode::read_video;
 use crate::error::AtvError;
 use crate::ffmpeg::{Decoder, Encoder};
 use crate::format::block::BLOCK_HEADER_LEN;
-use crate::format::header::{HEADER_LEN, Header, VERSION_3};
+use crate::format::header::{HEADER_LEN, Header, VERSION_3, VERSION_4};
 use crate::format::{Layout, payload_len};
 use crate::frames::{FrameSink, FrameSource, FrameWriter, HEADER_FRAMES};
+use crate::identity::{self, Identity, PublicIdentity, SIGNATURE_LEN};
 use crate::progress::Ctx;
 use crate::robust::{GROUP_FRAMES, GroupRepair};
 use crate::stream::{HASH_LEN, HashingWriter};
@@ -134,11 +135,22 @@ fn run(opts: &EncodeOptions, ctx: &Ctx) -> Result<EncodeReport, AtvError> {
     // key from a password takes a moment, so it happens before ffmpeg starts.
     let mut header = Header::plain(opts.mode);
     header.compressed = opts.compress;
-    let key = match &opts.protection {
-        Some(protection) => Some(crypto::lock(protection, &mut header)?),
-        None => None,
-    };
+    let (key, file_key) = lock_video(
+        opts.protection.as_ref(),
+        &opts.recipients,
+        opts.sign_with.is_some(),
+        &mut header,
+    )?;
     let raw = header.to_bytes();
+    // The stanzas that let each recipient find the file key (spec 6.5).
+    let stanzas = match &file_key {
+        Some(file_key) => identity::seal_for(&opts.recipients, file_key, &raw)?,
+        None => Vec::new(),
+    };
+    let people = People {
+        stanzas: &stanzas,
+        signer: opts.sign_with.as_ref(),
+    };
     ctx.check_cancel()?;
 
     if let Some(parent) = opts.output.parent()
@@ -148,8 +160,16 @@ fn run(opts: &EncodeOptions, ctx: &Ctx) -> Result<EncodeReport, AtvError> {
     }
     let layout = Layout::for_mode(opts.resolution, &opts.mode);
     ctx.set_bytes_total(plan.total_bytes);
+    let signature_len = if people.signer.is_some() {
+        SIGNATURE_LEN as u64
+    } else {
+        0
+    };
     ctx.set_frames_total(Some(data_frames_for(
-        sealed_len(tar_len(&plan) + HASH_LEN as u64, key.is_some()),
+        sealed_len(
+            tar_len(&plan) + HASH_LEN as u64 + signature_len,
+            key.is_some(),
+        ) + stanzas.len() as u64,
         layout,
         &opts.mode,
     )));
@@ -178,6 +198,7 @@ fn run(opts: &EncodeOptions, ctx: &Ctx) -> Result<EncodeReport, AtvError> {
         &header,
         &raw,
         key.as_ref(),
+        &people,
         opts.resolution,
         level,
         ctx,
@@ -235,6 +256,8 @@ fn run(opts: &EncodeOptions, ctx: &Ctx) -> Result<EncodeReport, AtvError> {
         format_version: header.version,
         compressed: header.compressed,
         encrypted: header.encrypted,
+        recipients: header.recipients,
+        signed: header.signed,
         verified: opts.verify,
         frame_rate,
         verify_repaired_bytes,
@@ -305,10 +328,56 @@ impl<W: Write> Write for Packed<W> {
     }
 }
 
-/// Stream the whole video into `sink`: two header frames, then the sealed
-/// body cut into data frames. `header` decides compression; `key` decides
-/// encryption. Returns the SHA-256 of the tar stream and the number of data
-/// frames.
+/// Choose how a video is locked and fill in its header: a password and/or key
+/// file, or recipients (spec 6.5), and the flag for a signature. Returns the
+/// stream key, and for a video locked for people the file key that the
+/// stanzas must carry. The two ways of locking are not combined.
+pub(crate) fn lock_video(
+    protection: Option<&Protection>,
+    recipients: &[PublicIdentity],
+    signed: bool,
+    header: &mut Header,
+) -> Result<(Option<Key>, Option<Key>), AtvError> {
+    let mut file_key = None;
+    let key = match (protection, recipients.is_empty()) {
+        (Some(_), false) => {
+            return Err(AtvError::invalid(
+                "lock a video with a password or key file, or for people; not both",
+            ));
+        }
+        (Some(protection), true) => Some(crypto::lock(protection, header)?),
+        (None, false) => {
+            let (key, shared) = crypto::lock_for_people(recipients.len(), header)?;
+            file_key = Some(shared);
+            Some(key)
+        }
+        (None, true) => None,
+    };
+    if signed {
+        if key.is_none() {
+            return Err(AtvError::invalid(
+                "a signed video must be locked: the signature is kept inside the encryption",
+            ));
+        }
+        header.signed = true;
+        header.version = VERSION_4;
+    }
+    Ok((key, file_key))
+}
+
+/// What a video carries for people (spec 6.5): the recipient stanzas that
+/// follow the header frames, and the identity that signs the body's hash.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct People<'a> {
+    pub stanzas: &'a [u8],
+    pub signer: Option<&'a Identity>,
+}
+
+/// Stream the whole video into `sink`: two header frames, the recipient
+/// stanzas if any, then the sealed body cut into data frames. `header`
+/// decides compression; `key` decides encryption. The body ends with the
+/// SHA-256 of the tar stream and, when `people` has a signer, a signature.
+/// Returns the SHA-256 of the tar stream and the number of data frames.
 // Each argument is a separate, already-prepared piece; bundling them would
 // only move the list into a struct used once.
 #[allow(clippy::too_many_arguments)]
@@ -317,6 +386,7 @@ pub(crate) fn write_video<S: FrameSink>(
     header: &Header,
     raw: &[u8; HEADER_LEN],
     key: Option<&Key>,
+    people: &People,
     resolution: Resolution,
     level: i32,
     ctx: &Ctx,
@@ -324,6 +394,8 @@ pub(crate) fn write_video<S: FrameSink>(
 ) -> Result<([u8; HASH_LEN], u64), AtvError> {
     let mut frames = FrameWriter::new(sink, resolution, &header.mode, header.version, ctx);
     frames.write_header(raw, resolution)?;
+    // The stanzas are not secret and are read before the key is known.
+    frames.write_all(people.stanzas)?;
     let body = match key {
         Some(key) => Body::Sealed(Box::new(SealWriter::new(&mut frames, key, header, raw)?)),
         None => Body::Plain(&mut frames),
@@ -338,6 +410,9 @@ pub(crate) fn write_video<S: FrameSink>(
     let mut body = packed.finish()?;
     // The body always ends with the hash of the tar stream.
     body.write_all(&sha256)?;
+    if let Some(signer) = people.signer {
+        body.write_all(&identity::sign(signer, raw, &sha256)?)?;
+    }
     body.finish()?;
     let data_frames = frames.finish()?;
     Ok((sha256, data_frames))
@@ -361,7 +436,7 @@ pub(crate) fn verify<S: FrameSource>(
         resolution,
         ctx,
         None,
-        |_header, raw| {
+        |_header, raw, _stanzas| {
             if raw == expected_raw {
                 Ok(key.cloned())
             } else {
@@ -371,7 +446,7 @@ pub(crate) fn verify<S: FrameSource>(
         |tar| Ok(io::copy(tar, &mut io::sink()).map(|_| ())?),
     );
     match result.map_err(|error| ctx.resolve(error)) {
-        Ok(((), sha256, _)) if &sha256 == expected_sha256 => Ok(()),
+        Ok(done) if &done.sha256 == expected_sha256 => Ok(()),
         Ok(_) => Err(AtvError::VerifyFailed),
         // Problems with the machine rather than with the video keep their own message.
         Err(

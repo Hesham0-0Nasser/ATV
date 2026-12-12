@@ -31,6 +31,9 @@ const S = {
     dest: "keep", fps: null, // Smart delivery: where the video is going
     av1Choice: null, // null: automatic (YouTube, small jobs); true/false: chosen
     keyFile: null, keyError: "",
+    lockKind: "secret", // "secret": password and/or key file; "people": locked for identities
+    recipients: [], // { name, fingerprint, path }
+    includeMe: true, sign: false, peopleError: "",
     pw: null, // { score, enough, warning } for the password being typed
     packed: null, // { key, bytes } once the items' compressed size is measured
     chosenOutput: null, output: null,
@@ -39,6 +42,7 @@ const S = {
   },
   dec: {
     video: null, probing: false, keyFile: null,
+    identity: null, // an identity file chosen here; else the one in Settings
     out: null, // { path, friendly }
     unlockError: "",
     result: null,
@@ -545,9 +549,28 @@ function renderEncode() {
 
   // Protection
   show($("protection"), e.encrypt);
-  $("protection-note").textContent = e.encrypt
-    ? "Without the password or key file, the files cannot be recovered."
-    : "Encryption is off: anyone with the video can restore the files.";
+  const people = e.encrypt && e.lockKind === "people";
+  const me = S.settings.identity;
+  setSeg("lock-kind", e.lockKind);
+  show($("lock-secret"), !people);
+  show($("lock-people"), people);
+  show($("include-me-row"), people && Boolean(me));
+  setSwitch("include-me", e.includeMe);
+  show($("sign-row"), Boolean(me));
+  $("sign-name").textContent = me?.name ?? "";
+  setSwitch("sign", e.sign);
+  show($("no-identity-hint"), !me);
+  show($("people-error"), Boolean(e.peopleError));
+  $("people-error-text").textContent = e.peopleError;
+  $("people-list").innerHTML = e.recipients.map((person, index) => `
+    <div class="row" style="gap:8px">
+      <span class="key-chip" style="max-width:none; flex:1" title="${esc(person.fingerprint)}">${icon("key", 13, 1.3)}<span>${esc(person.name)}</span><span class="caption-text" style="margin-left:auto">${esc(person.fingerprint)}</span><button class="icon-btn" style="width:18px; height:18px; border-radius:9px" data-action="remove-person" data-index="${index}" title="Remove" aria-label="Remove ${esc(person.name)}">${icon("close", 9, 2.2)}</button></span>
+    </div>`).join("");
+  $("protection-note").textContent = !e.encrypt
+    ? "Encryption is off: anyone with the video can restore the files."
+    : people
+      ? "Only the people you add can recover the files. Without their identity file, nobody can."
+      : "Without the password or key file, the files cannot be recovered.";
   const password = $("password").value;
   const confirm = $("confirm").value;
   // zxcvbn's 0-4 score; only 4 may be a video's only secret (spec 6.4).
@@ -558,7 +581,8 @@ function renderEncode() {
     bar.style.background = index >= bars ? "var(--ctl)" : pw.enough ? "var(--good)" : bars >= 2 ? "var(--warn)" : "var(--bad)";
   });
   $("strength-word").textContent = pw ? (pw.enough ? "Strong" : ["Weak", "Weak", "Fair", "Almost"][pw.score] ?? "Weak") : "";
-  const weak = e.encrypt && Boolean(pw) && !pw.enough && !e.keyFile;
+  const secretMode = e.encrypt && !people;
+  const weak = secretMode && Boolean(pw) && !pw.enough && !e.keyFile;
   show($("pw-weak"), weak);
   $("pw-weak-text").textContent = weak ? `${pw.warning ? `${pw.warning} ` : ""}Too easy to guess: use a longer phrase, or add a key file.` : "";
   const matches = password.length > 0 && password === confirm;
@@ -592,11 +616,12 @@ function renderEncode() {
   $("sum-frames").textContent = measuring || !summary ? "—" : summary.frames;
   let reason = "";
   if (measuring) reason = "Measuring the items…";
-  else if (e.encrypt && !usesPassword && !e.keyFile) reason = "Add a password or a key file";
-  else if (e.encrypt && usesPassword && !e.keyFile && !e.pw) reason = "Checking the password…";
+  else if (people && e.recipients.length === 0 && !(me && e.includeMe)) reason = "Add a person to lock the video for";
+  else if (secretMode && !usesPassword && !e.keyFile) reason = "Add a password or a key file";
+  else if (secretMode && usesPassword && !e.keyFile && !e.pw) reason = "Checking the password…";
   else if (weak) reason = "Choose a harder password, or add a key file";
-  else if (e.encrypt && usesPassword && !confirm) reason = "Type the password again to confirm it";
-  else if (mismatch) reason = "The two passwords don’t match";
+  else if (secretMode && usesPassword && !confirm) reason = "Type the password again to confirm it";
+  else if (secretMode && mismatch) reason = "The two passwords don’t match";
   $("start-reason").textContent = reason || (measuringPacked() && e.compress ? "Working out the compressed size…" : "");
   $("create-video").disabled = Boolean(reason) || Boolean(S.job);
 }
@@ -628,7 +653,10 @@ function renderDecode() {
   $("dec-resized").textContent = v.resized ? `${v.resized}, read scaled back` : "";
   $("dec-mode").textContent = v.mode;
   $("dec-length").textContent = v.length;
-  $("dec-protection").textContent = v.encrypted ? "Encrypted" : "Not encrypted";
+  $("dec-protection").textContent = v.needs_identity
+    ? `Locked for ${v.recipients === 1 ? "1 person" : `${v.recipients} people`}`
+    : v.encrypted ? "Encrypted" : "Not encrypted";
+  show($("dec-signed-line"), v.signed);
   show($("dec-lock-icon"), v.encrypted);
   show($("dec-names-hidden"), v.encrypted);
   show($("dec-names-plain"), !v.encrypted);
@@ -636,6 +664,11 @@ function renderDecode() {
   show($("unlock-card"), v.encrypted);
   show($("dec-pw-field"), v.needs_password);
   show($("dec-key-row"), v.needs_key_file);
+  const identity = d.identity ?? S.settings.identity;
+  show($("dec-id-row"), v.needs_identity);
+  show($("dec-id-chip"), v.needs_identity && Boolean(identity));
+  $("dec-id-name").textContent = identity?.name ?? "";
+  show($("dec-id-choose"), v.needs_identity && !identity);
   show($("dec-key-chip"), Boolean(d.keyFile));
   $("dec-key-name").textContent = d.keyFile?.name ?? "";
   show($("unlock-error"), Boolean(d.unlockError));
@@ -648,6 +681,7 @@ function renderDecode() {
   let reason = "";
   if (v.needs_password && !$("dec-password").value) reason = v.needs_key_file ? "Enter the password and choose the key file" : "Enter the password";
   else if (v.needs_key_file && !d.keyFile) reason = "Choose the key file";
+  else if (v.needs_identity && !identity) reason = "Choose your identity file";
   $("dec-reason").textContent = reason;
   $("restore-files").disabled = Boolean(reason) || Boolean(S.job);
 }
@@ -804,6 +838,13 @@ function renderSettings() {
   setSwitch("default-smallest", s.smallest);
   show($("default-smallest-row"), s.compress);
   setSwitch("default-verify", s.verify);
+  show($("identity-none"), !s.identity);
+  show($("identity-have"), Boolean(s.identity));
+  $("identity-shown-name").textContent = s.identity?.name ?? "";
+  $("identity-fingerprint").textContent = s.identity?.fingerprint ?? "";
+  $("identity-create").disabled = !$("identity-name").value.trim();
+  show($("identity-error"), Boolean(S.identityError));
+  $("identity-error-text").textContent = S.identityError ?? "";
   $("set-out").textContent = s.output_folder_friendly;
   $("set-out").title = s.output_folder;
   const f = S.ffmpeg;
@@ -871,7 +912,8 @@ function jobFinished(finished) {
       $("done-size").textContent = finished.size;
       $("done-details").textContent = finished.details;
       show($("done-verified"), finished.verified);
-      show($("done-keep"), finished.details.includes("Encrypted") && !finished.details.includes("Not encrypted"));
+      $("done-keep").textContent = finished.keep_note;
+      show($("done-keep"), Boolean(finished.keep_note));
       if (S.enc.lastPreview) drawGray($("done-thumb"), S.enc.lastPreview); else clearCanvas($("done-thumb"));
       // Secrets are not kept on screen longer than needed.
       resetPasswordFields();
@@ -880,6 +922,10 @@ function jobFinished(finished) {
       S.dec.result = { done: finished };
       $("restored-summary").textContent = finished.summary;
       $("restored-repaired").textContent = finished.repaired;
+      show($("restored-signer"), Boolean(finished.signer));
+      $("restored-signer-text").textContent = finished.signer
+        ? `Signed by ${finished.signer.name} (${finished.signer.fingerprint}). The signature is valid; anyone can pick any name, so check the fingerprint with the sender.`
+        : "";
       $("restored-more").textContent = finished.more;
       $("restored-items").innerHTML = finished.items.map((item) => `
         <div class="item tall">
@@ -894,7 +940,7 @@ function jobFinished(finished) {
       break;
     case "failed": {
       const error = finished.error;
-      if (!encoding && (error.code === "wrong_key" || error.code === "key_required")) {
+      if (!encoding && ["wrong_key", "key_required", "identity_required", "not_recipient"].includes(error.code)) {
         // Stays on the unlock step so the person can try again (brief 2e).
         S.dec.unlockError = error.code === "wrong_key" ? error.text : error.text;
       } else if (encoding) {
@@ -1028,6 +1074,7 @@ async function startEncode() {
   const e = S.enc;
   if ($("create-video").disabled) return;
   const password = $("password").value;
+  const people = e.encrypt && e.lockKind === "people";
   const request = {
     inputs: e.items.map((item) => item.path),
     output: e.output.path,
@@ -1035,8 +1082,11 @@ async function startEncode() {
     compress: e.compress, smallest: e.smallest, verify: e.verify, encrypt: e.encrypt,
     frame_rate: e.mode === "robust" ? e.fps : null,
     av1: e.mode === "robust" && useAv1(),
-    password: e.encrypt && password ? password : null,
-    key_file: e.encrypt && e.keyFile ? e.keyFile.path : null,
+    password: e.encrypt && !people && password ? password : null,
+    key_file: e.encrypt && !people && e.keyFile ? e.keyFile.path : null,
+    recipients: people ? e.recipients.map((person) => person.path) : [],
+    include_me: people && e.includeMe && Boolean(S.settings.identity),
+    sign: e.encrypt && e.sign && Boolean(S.settings.identity),
     input_bytes: e.items.reduce((sum, item) => sum + (item.bytes || 0), 0),
   };
   const meta = [plural(e.items.length, "item"), sizeText(request.input_bytes), e.encrypt ? "Encrypted" : "Not encrypted"].join(" · ");
@@ -1057,7 +1107,7 @@ async function startEncode() {
 async function openVideo(path, online = null) {
   if (S.job) return;
   S.page = "decode";
-  S.dec = { ...S.dec, video: null, probing: true, keyFile: null, unlockError: "", result: null, online };
+  S.dec = { ...S.dec, video: null, probing: true, keyFile: null, identity: null, unlockError: "", result: null, online };
   $("dec-password").value = "";
   render();
   try {
@@ -1083,6 +1133,7 @@ async function startDecode() {
     output_dir: d.out.path,
     password: v.needs_password ? $("dec-password").value : null,
     key_file: v.needs_key_file && d.keyFile ? d.keyFile.path : null,
+    identity: v.needs_identity ? (d.identity ?? S.settings.identity)?.path ?? null : null,
     resolution: v.resolution,
     mode: v.tag.split(" · ")[1] ?? v.mode,
     robust: v.robust, encrypted: v.encrypted, compressed: v.compressed,
@@ -1214,6 +1265,51 @@ const ACTIONS = {
     render();
   },
   "clear-key": () => { S.enc.keyFile = null; S.enc.keyError = ""; render(); },
+  "add-person": async () => {
+    try {
+      const person = await invoke("choose_recipient");
+      if (person && !S.enc.recipients.some((other) => other.fingerprint === person.fingerprint)) S.enc.recipients.push(person);
+      S.enc.peopleError = "";
+    } catch (error) { S.enc.peopleError = String(error); }
+    render();
+  },
+  "remove-person": (button) => { S.enc.recipients.splice(Number(button.dataset.index), 1); render(); },
+  "create-identity": async () => {
+    const name = $("identity-name").value.trim();
+    if (!name) return;
+    try {
+      const made = await invoke("create_identity", { name });
+      if (made) { S.settings.identity = made; S.identityError = ""; $("identity-name").value = ""; }
+    } catch (error) { S.identityError = String(error); }
+    render();
+  },
+  "choose-identity": async () => {
+    try {
+      const chosen = await invoke("choose_identity");
+      if (chosen) { S.settings.identity = chosen; S.identityError = ""; }
+    } catch (error) { S.identityError = String(error); }
+    render();
+  },
+  "forget-identity": async () => { S.settings = await invoke("forget_identity"); S.enc.sign = false; render(); },
+  "export-identity": async () => {
+    try { await invoke("export_public_identity"); S.identityError = ""; }
+    catch (error) { S.identityError = String(error); }
+    render();
+  },
+  "dec-choose-identity": async () => {
+    try {
+      const chosen = await invoke("choose_identity");
+      if (chosen) { S.settings.identity = chosen; S.dec.identity = null; S.dec.unlockError = ""; }
+    } catch (error) { S.dec.unlockError = String(error); }
+    render();
+  },
+  "dec-clear-identity": async () => {
+    try {
+      const chosen = await invoke("choose_identity");
+      if (chosen) { S.settings.identity = chosen; S.dec.identity = null; S.dec.unlockError = ""; }
+    } catch (error) { S.dec.unlockError = String(error); }
+    render();
+  },
   "change-output": async () => {
     const chosen = await invoke("choose_output_file", { current: S.enc.output.path, mode: S.enc.mode });
     if (chosen) { S.enc.chosenOutput = chosen.path; await refreshEncode(); }
@@ -1381,6 +1477,7 @@ function wire() {
 
   $("password").addEventListener("input", () => { render(); checkStrength(); });
   $("confirm").addEventListener("input", () => render());
+  $("identity-name").addEventListener("input", () => render());
   $("password").addEventListener("keydown", (event) => { if (event.key === "Enter") $("confirm").focus(); });
   $("confirm").addEventListener("keydown", (event) => { if (event.key === "Enter") startEncode(); });
   $("dec-password").addEventListener("input", () => { S.dec.unlockError = ""; render(); });
@@ -1435,6 +1532,7 @@ async function pickSegment(name, value) {
     case "mode": S.enc.mode = value; S.enc.dest = "custom"; S.enc.fps = null; break;
     case "cell": S.enc.cell = number(value); S.enc.dest = "custom"; S.enc.fps = null; break;
     case "parity": S.enc.parity = number(value); S.enc.dest = "custom"; S.enc.fps = null; break;
+    case "lock-kind": S.enc.lockKind = value; render(); return;
     case "appearance": return saveSettings({ appearance: value });
     case "material": return saveSettings({ material: value });
     case "default-resolution": return saveSettings({ resolution: value });
@@ -1449,6 +1547,8 @@ async function flipSwitch(name) {
   switch (name) {
     case "encrypt": S.enc.encrypt = !S.enc.encrypt; break;
     case "compress": S.enc.compress = !S.enc.compress; break;
+    case "include-me": S.enc.includeMe = !S.enc.includeMe; break;
+    case "sign": S.enc.sign = !S.enc.sign; break;
     case "av1": S.enc.av1Choice = !useAv1(); break;
     case "smallest": S.enc.smallest = !S.enc.smallest; break;
     case "verify": S.enc.verify = !S.enc.verify; break;

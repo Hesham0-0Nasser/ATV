@@ -227,6 +227,10 @@
                   <button class="switch" role="switch" aria-labelledby="lbl-enc" data-switch="encrypt"></button>
                 </div>
                 <div id="protection" style="display:flex; flex-direction:column">
+                  <div class="row" style="padding:0 0 12px"><span class="label" id="lbl-lockkind">Lock with</span>
+                    <div class="seg wide" role="radiogroup" aria-labelledby="lbl-lockkind" data-seg="lock-kind"><button role="radio" data-value="secret">Password</button><button role="radio" data-value="people">People</button></div>
+                  </div>
+                  <div id="lock-secret" style="display:flex; flex-direction:column">
                   <div style="display:flex; flex-direction:column; gap:8px">
                     <div class="field">
                       <input id="password" type="password" placeholder="Password" autocomplete="new-password" spellcheck="false" aria-label="Password">
@@ -253,6 +257,17 @@
                     <span style="margin-right:2px">Needed to restore</span>
                     <span id="needed"></span>
                   </div>
+                  </div>
+                  <div id="lock-people" style="display:flex; flex-direction:column; gap:10px" hidden>
+                    <div class="hint">Only the people you add can open this video, each with their own identity file. The video does not say who they are. Locked with ML-KEM-1024 and X25519, so it also holds against future quantum computers.</div>
+                    <div id="people-list" style="display:flex; flex-direction:column; gap:6px"></div>
+                    <div class="row" style="gap:8px"><button class="btn small" data-action="add-person">Add Person…</button><span class="hint">Choose their public file (.atvpub)</span></div>
+                    <div class="field-error" id="people-error" hidden><span data-icon="error-circle" data-size="14"></span><span id="people-error-text"></span></div>
+                    <div class="row" id="include-me-row" style="padding:2px 0"><div class="label" id="lbl-me">Also lock it for me</div><button class="switch" role="switch" aria-labelledby="lbl-me" data-switch="include-me"></button></div>
+                  </div>
+                  <div class="sep" style="margin:12px 0 4px"></div>
+                  <div class="row" id="sign-row" style="padding:6px 0"><div class="label" style="display:flex; flex-direction:column; gap:2px"><div id="lbl-sign">Sign as <span id="sign-name"></span></div><div class="hint">Proves the video is from you. Only people who can open it see the signature.</div></div><button class="switch" role="switch" aria-labelledby="lbl-sign" data-switch="sign"></button></div>
+                  <div class="hint" id="no-identity-hint" style="padding:4px 0 2px">To sign videos, or to open ones sent to you, create your identity in Settings.</div>
                 </div>
                 <div class="note" style="margin-top:12px"><span data-icon="info" data-size="14"></span><span id="protection-note">Without the password or key file, the files cannot be recovered.</span></div>
               </div>
@@ -335,6 +350,7 @@
               <div class="info-line"><span>Mode</span><span id="dec-mode"></span></div>
               <div class="info-line"><span>Length</span><span id="dec-length"></span></div>
               <div class="info-line"><span>Protection</span><span id="dec-lock-icon"><span data-icon="lock" data-size="13"></span></span><span id="dec-protection"></span></div>
+              <div class="info-line" id="dec-signed-line" hidden><span>Signature</span><span>Signed (who is shown after opening)</span></div>
               <div class="info-foot" id="dec-names-hidden"><span data-icon="document" data-size="13"></span>File names are shown after unlocking.</div>
               <div class="info-foot" id="dec-names-plain" hidden><span data-icon="document" data-size="13"></span><span id="dec-size"></span></div>
             </div>
@@ -344,6 +360,11 @@
                 <div class="hint" style="margin:2px 0 12px">Use what was set when this video was made.</div>
                 <div class="field" id="dec-pw-field" style="padding-right:9px"><input id="dec-password" type="password" placeholder="Password" autocomplete="current-password" spellcheck="false" aria-label="Password"></div>
                 <div class="field-error" id="unlock-error" style="margin-top:8px" hidden><span data-icon="error-circle" data-size="14"></span><span id="unlock-error-text"></span></div>
+                <div class="row" style="gap:8px; margin-top:0" id="dec-id-row">
+                  <span class="label">Identity</span>
+                  <span class="key-chip" id="dec-id-chip" hidden><span data-icon="key" data-size="13"></span><span id="dec-id-name"></span><button class="icon-btn" style="width:18px; height:18px; border-radius:9px" data-action="dec-clear-identity" title="Use another" aria-label="Use another identity file"><span data-icon="close" data-size="9" data-stroke="2.2"></span></button></span>
+                  <button class="btn small" data-action="dec-choose-identity" id="dec-id-choose">Choose Identity File…</button>
+                </div>
                 <div class="row" style="gap:8px; margin-top:12px" id="dec-key-row">
                   <span class="label">Key file</span>
                   <span class="key-chip" id="dec-key-chip" hidden><span data-icon="key" data-size="13"></span><span id="dec-key-name"></span><button class="icon-btn" style="width:18px; height:18px; border-radius:9px" data-action="dec-clear-key" title="Clear" aria-label="Clear the key file"><span data-icon="close" data-size="9" data-stroke="2.2"></span></button></span>
@@ -408,7 +429,7 @@
               <div class="fact"><span>Resolution</span><span id="done-details"></span></div>
             </div>
           </div>
-          <div class="sub" style="font-size:12px" id="done-keep">Keep the password or key file: without it the files cannot be recovered.</div>
+          <div class="sub" style="font-size:12px" id="done-keep"></div>
           <div class="actions"><button class="btn reveal-label" data-action="reveal-video">Show in Explorer</button><button class="btn primary" data-action="encode-another">Encode Another</button></div>
         </div>
       </section>
@@ -422,6 +443,7 @@
               <div class="row" style="gap:10px"><span style="font-size:22px; font-weight:650; letter-spacing:-0.02em">Files restored</span><span class="badge good"><span data-icon="shield-check" data-size="12" data-stroke="1.6"></span>Integrity confirmed</span></div>
               <div style="color:var(--text2)" id="restored-summary"></div>
               <div class="caption-text" style="font-size:12px" id="restored-repaired"></div>
+              <div class="caption-text" style="font-size:12px; display:flex; align-items:center; gap:6px" id="restored-signer" hidden><span data-icon="shield-check" data-size="13" data-stroke="1.6"></span><span id="restored-signer-text"></span></div>
             </div>
           </div>
           <div class="card" style="padding:6px; min-height:0; overflow:auto"><div id="restored-items"></div><div class="caption-text" style="padding:6px 10px" id="restored-more"></div></div>
@@ -496,6 +518,22 @@
             </div>
           </div>
           <div class="stack">
+            <div class="card pad" id="identity-card">
+              <div class="card-title" style="padding-bottom:2px">My identity</div>
+              <div class="hint" style="padding-bottom:8px">Lets people lock videos for you, and lets you sign videos. Post-quantum: ML-KEM-1024 and ML-DSA-87, each with a classical key beside it.</div>
+              <div id="identity-none">
+                <div class="field"><input id="identity-name" type="text" maxlength="63" placeholder="Your name (shown on videos you sign)" spellcheck="false" aria-label="Your name"></div>
+                <div class="row" style="gap:8px; margin-top:10px"><button class="btn small" data-action="create-identity" id="identity-create">Create Identity…</button><button class="btn small" data-action="choose-identity">Choose Existing…</button></div>
+              </div>
+              <div id="identity-have" hidden>
+                <div class="row" style="padding:6px 0"><span class="label" style="font-weight:600" id="identity-shown-name"></span></div>
+                <div class="mono" style="font-size:12px; user-select:text" id="identity-fingerprint"></div>
+                <div class="hint" style="margin-top:4px">Check this fingerprint with the other person, in person or by phone, so you know the file really is theirs.</div>
+                <div class="row" style="gap:8px; margin-top:10px"><button class="btn small" data-action="export-identity">Save Public File…</button><button class="btn small" data-action="forget-identity">Forget</button></div>
+              </div>
+              <div class="field-error" id="identity-error" style="margin-top:8px" hidden><span data-icon="error-circle" data-size="14"></span><span id="identity-error-text"></span></div>
+              <div class="note" style="margin-top:12px"><span data-icon="info" data-size="14"></span><span>The identity file holds your secret and is not protected by a password. Keep it private: anyone who has it can open videos locked for you and sign as you. Back it up, because a lost file cannot be recovered.</span></div>
+            </div>
             <div class="card pad" id="tools-card">
               <div class="row" style="padding:12px 0 2px"><span class="label" style="font-weight:600">Tools</span><span class="caption-text" id="tools-checked"></span><button class="btn small" data-action="wz-again" id="wz-again">Run Setup</button><button class="btn small" data-action="tools-check" id="tools-check">Check for Updates</button></div>
               <div class="hint" style="padding-bottom:6px">ATV installs these from their official releases and checks every download against the checksum the project publishes.</div>

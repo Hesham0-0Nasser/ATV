@@ -42,6 +42,19 @@ pub enum AtvError {
     #[error("wrong password or key file, or the video is damaged")]
     WrongKey,
 
+    /// The video is locked for people and no identity file was given.
+    #[error("this video is locked for specific people: choose your identity file (.atvid)")]
+    IdentityRequired,
+
+    /// The video is locked for people, and the identity given is not one of them.
+    #[error("this video was locked for other people, not for your identity")]
+    NotARecipient,
+
+    /// A signature on the video does not match it: the video was changed
+    /// after it was signed, or the signature was forged.
+    #[error("the signature on this video is not valid: it was changed after signing, or forged")]
+    BadSignature,
+
     /// Encode only: the password is the video's only secret and is too easy
     /// to guess (spec 6.4). A longer password or a key file fixes it.
     #[error("this password is too easy to guess: use a longer phrase, or add a key file")]

@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::crypto::Protection;
 use crate::ffmpeg::FfmpegTools;
+use crate::identity::{Identity, PublicIdentity, Signer};
 
 /// Frames per second of every ATV video in format version 1.
 pub const FPS: u32 = 30;
@@ -136,6 +137,14 @@ pub struct EncodeOptions {
     pub smallest: bool,
     /// Encrypt the data with these secrets. `None` leaves the video readable by anyone.
     pub protection: Option<Protection>,
+    /// Lock the video for these people instead (spec 6.5): only they can open
+    /// it, each with their own identity file. Cannot be combined with
+    /// `protection`. At most [`crate::MAX_RECIPIENTS`].
+    pub recipients: Vec<PublicIdentity>,
+    /// Sign the video as this identity. The video must be locked (by
+    /// `protection` or `recipients`): the signature is stored inside the
+    /// encryption, so only people who can open the video see who signed it.
+    pub sign_with: Option<Identity>,
     /// Decode the finished video and check it matches before reporting success.
     pub verify: bool,
     /// Keep the video file even if verification fails. Normally it is deleted.
@@ -159,6 +168,8 @@ pub struct DecodeOptions {
     pub output_dir: PathBuf,
     /// The password and/or key file, for an encrypted video.
     pub protection: Option<Protection>,
+    /// Your identity, for a video that was locked for people.
+    pub identity: Option<Identity>,
     /// Resolved ffmpeg and ffprobe, from [`crate::find_ffmpeg`].
     pub tools: FfmpegTools,
 }
@@ -215,10 +226,16 @@ pub struct EncodeReport {
     pub output: PathBuf,
     pub resolution: Resolution,
     pub mode: Mode,
-    /// The ATV format version written: 3 for Robust, 1 for Lossless.
+    /// The ATV format version written: 3 for Robust, 1 for Lossless, 4 when
+    /// the video is locked for people or signed.
     pub format_version: u8,
     pub compressed: bool,
     pub encrypted: bool,
+    /// How many people the video is locked for (0 when it is locked with a
+    /// password or key file, or not at all).
+    pub recipients: u8,
+    /// The video carries your signature.
+    pub signed: bool,
     /// The finished video was decoded again and matched.
     pub verified: bool,
     /// Frames per second of the video.
@@ -266,6 +283,9 @@ pub struct DecodeReport {
     pub repaired_bytes: u64,
     /// Archive entries that were not restored (links and special files).
     pub skipped_entries: u64,
+    /// Who signed the video, when it is signed. The signature was checked.
+    /// The name is the signer's own choice; trust the fingerprint.
+    pub signer: Option<Signer>,
 }
 
 /// What a video says about itself in its header frame. Nothing here is secret.
@@ -282,6 +302,12 @@ pub struct VideoInfo {
     pub needs_password: bool,
     /// The video needs a key file to decode.
     pub needs_key_file: bool,
+    /// The video is locked for specific people and needs an identity file.
+    pub needs_identity: bool,
+    /// How many people it is locked for (0 when it is not).
+    pub recipients: u8,
+    /// The video carries a signature (who signed it is only visible after opening it).
+    pub signed: bool,
     /// Name of the video codec, as ffprobe reports it.
     pub codec: String,
     /// Length in seconds, if ffprobe could tell.

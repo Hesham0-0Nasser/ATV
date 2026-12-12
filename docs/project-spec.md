@@ -29,6 +29,7 @@ An input such as a zip file is treated as plain bytes. ATV does not need to unde
 | Layout | Left sidebar: Encode, Decode, History, Settings |
 | Language of the UI | English only |
 | Features in v1 | Drag and drop (files, several files, folders); live frame preview; verify after encode; optional compression before encoding |
+| Phones (planned, 19 Nov 2026) | Android and iPhone apps from the same code: encode and decode, without YouTube links. On Android ffmpeg is bundled inside the app; on iPhone the phone's own video engine is used. Order and checks: build plan, milestones 8 to 12. |
 
 Things added by the spec author that the maintainer has not explicitly confirmed (flag them if they cause trouble):
 
@@ -87,12 +88,13 @@ pub fn measure_packed(inputs: &[PathBuf], cancel: &CancelToken) -> Result<u64, A
 pub fn estimate_packed(packed_bytes: u64, resolution: Resolution, mode: &Mode) -> Estimate;
 pub fn password_strength(password: &str) -> PasswordStrength; // zxcvbn score 0-4, enough, warning
 pub fn generate_key_file(path: &Path) -> Result<(), AtvError>;
+pub fn generate_identity(path: &Path, name: &str) -> Result<PublicIdentity, AtvError>; // section 6.5
 pub fn find_ffmpeg(override_path: Option<&Path>) -> Result<FfmpegTools, AtvError>;
 ```
 
 `Event` carries: the current stage, bytes done and total, frames done, an optional small preview image (already downscaled, at most about 10 per second), and counts of repaired bytes in Robust mode.
 
-`AtvError` variants at minimum: `FfmpegNotFound`, `FfmpegFailed { stderr }`, `NotAtvVideo`, `UnsupportedVersion`, `UnsupportedResolution`, `KeyRequired { password, key_file }`, `WrongKey`, `Damaged { frame }`, `VerifyFailed`, `Cancelled`, `Io`.
+`AtvError` variants at minimum: `FfmpegNotFound`, `FfmpegFailed { stderr }`, `NotAtvVideo`, `UnsupportedVersion`, `UnsupportedResolution`, `KeyRequired { password, key_file }`, `WrongKey`, `IdentityRequired`, `NotARecipient`, `BadSignature`, `Damaged { frame }`, `VerifyFailed`, `Cancelled`, `Io`.
 
 Added while building (milestone 1): `IntegrityFailed` (every frame was readable but the SHA-256 at the end does not match), `UnsafePath { path }` (an archive entry tried to leave the output folder, section 4.2), and `InvalidInput { message }` (the request itself cannot be done: no inputs, an unreadable input, a wrong output file name). `FfmpegNotFound` carries a `detail` sentence saying what is wrong (not found, cannot run, or missing an encoder).
 
@@ -189,12 +191,13 @@ Added while building: if no single copy in a frame is intact, the decoder takes 
 | Offset | Size | Field |
 |---|---|---|
 | 0 | 4 | Magic, ASCII `ATV1` |
-| 4 | 1 | Format version: 1 (Lossless, and Robust before 13 Nov 2026), 2 (Robust, section 5.4a), 3 (Robust since 14 Nov 2026, section 5.4b) |
+| 4 | 1 | Format version: 1 (Lossless, and Robust before 13 Nov 2026), 2 (Robust, section 5.4a), 3 (Robust since 14 Nov 2026, section 5.4b), 4 (locked for people and/or signed, section 6.5; Robust uses version 3's repair) |
 | 5 | 1 | Mode: 0 = Lossless, 1 = Robust |
 | 6 | 1 | Cell size: 1, 4 or 8 |
-| 7 | 1 | Flags: bit 0 compressed, bit 1 encrypted, bit 2 password used, bit 3 key file used |
+| 7 | 1 | Flags: bit 0 compressed, bit 1 encrypted, bit 2 password used, bit 3 key file used, bit 4 locked for people, bit 5 signed (bits 4 and 5 only in version 4) |
 | 8 | 1 | Repair strength: Reed-Solomon parity bytes per 255-byte codeword in versions 1 and 2; in version 3, 64 = strong and 32 = standard LDPC (0 in Lossless) |
-| 9 | 3 | Reserved, zero |
+| 9 | 1 | Number of recipients, 0 to 64 (version 4; zero otherwise) |
+| 10 | 2 | Reserved, zero |
 | 12 | 4 | Argon2 memory in KiB (0 if no password) |
 | 16 | 4 | Argon2 iterations |
 | 20 | 4 | Argon2 parallelism |
@@ -373,6 +376,42 @@ Maintainer's decision (14 Nov 2026), after a guessing test cracked a video locke
 - The check is in `crypto::lock`, so the app and the CLI follow the same rule. The CLI checks right after the first "New password:" prompt and prints zxcvbn's reason. The app's Encode screen shows zxcvbn's score as the strength meter (Weak, Fair, Almost, Strong), the reason in red under it, and keeps Create Video disabled ("Choose a harder password, or add a key file") until the password scores 4 or a key file is added.
 - **Tamper test** (14 Nov 2026, against Lossless videos, with the frame and header CRCs recomputed so only the cryptography could notice): the header changed to say "not encrypted"; Argon2 cut to 8 KiB, 1 pass, 1 lane, with the right password; the key-file flag, or the password flag, removed from a video that needs both; one ciphertext bit flipped; the last frame cut off and the one before marked last; the two data frames swapped and renumbered; a frame spliced in from another video with the same password; the header of another same-password video; salt and nonce prefix zeroed. Every one was refused, with no file restored, no plaintext anywhere and no temporary folder left; the untouched video restored. No password or key-file content was found in ATV's settings, history, cache or WebView2 storage after use, in UTF-8 or UTF-16. Two refusals had unclear messages, fixed the same day: a header claiming "not encrypted" gave zstd's "Unknown frame descriptor" (now `Corrupt`), and a cut-off end gave "data frame 0 could not be recovered" (now `Truncated`).
 - zxcvbn looks at the first 100 characters only, so a pasted essay cannot stall it. The app sends the password to the Rust side on each keystroke only to judge it; it is wiped after (`Zeroizing`) and never kept or logged. zxcvbn's own working copies are ordinary memory, freed but not wiped.
+
+### 6.5 Identities: locking for people, and signatures (5 Dec 2026)
+
+Maintainer's decisions (5 Dec 2026): add **public-key locking** (a video that only named people can open, without sharing a password) and **signatures** (proof of who made a video), both **post-quantum hybrids at the highest level**, with the private key in a **plain file with no passphrase**, the signature kept **inside the encryption**, built **before the phone apps**. Why a hybrid: every operation uses a post-quantum algorithm and a classical one, so an attacker must break both. Why the highest level: sources recommend it, and it costs a few kilobytes. The post-quantum parts come from the RustCrypto crates `ml-kem` 0.3.4 and `ml-dsa` 0.1.2, which say they are **not independently audited** yet (the classical halves, `x25519-dalek` and `ed25519-dalek` 3.0.0, are widely reviewed). The ML-KEM and X25519 combination is not the X-Wing draft: X-Wing uses ML-KEM-768, and the maintainer chose the 1024 level.
+
+**Identity.** One random 32-byte secret, kept in an `.atvid` file. Four keys come from it with `HKDF-SHA256(salt = "ATV identity v1", ikm = secret, info = label)`: `ml-kem-1024` (64 bytes, the ML-KEM seed), `x25519`, `ed25519` and `ml-dsa-87` (32 bytes each). The public identity is `X25519 key (32) ‖ ML-KEM-1024 key (1568) ‖ Ed25519 key (32) ‖ ML-DSA-87 key (2592)` = **4,224 bytes**, shared as an `.atvpub` file. Its **fingerprint** is `ATV-XXXX-XXXX-XXXX-XXXX-XXXX`: the first 80 bits of the SHA-256 of those 4,224 bytes, in four-letter groups (a name is not part of it). People compare fingerprints in person or by phone; the app shows it next to every identity and every signer.
+
+Files (plain text, never replaced: they are created with "must not exist", readable by the current user only on macOS and Linux):
+
+```
+ATV-ID-1                      ATV-PUB-1
+name: <up to 63 bytes>        name: <up to 63 bytes>
+secret: <64 hex characters>   key: <base64 of the 4,224 bytes>
+```
+
+**The decision to have no passphrase** (maintainer's choice over the recommended passphrase): anyone who gets a copy of the `.atvid` file can open every video locked for that person and sign as them; losing the file loses access for good, and there is no recovery. The app says both next to the Create button. The file is read into memory only while a job runs, and its secret is wiped when dropped. Names are the person's own choice and **are not checked**: only the fingerprint identifies someone.
+
+**Locking for people** (format version 4, header byte 9 = number of recipients, flags bit 4). The video gets a random 32-byte *file key*; the stream key is `HKDF-SHA256(salt = header salt, ikm = file key, info = "ATV v1 stream key")`, so the body is sealed exactly as in 6.2. For each recipient a **stanza** of 1,648 bytes holds the file key:
+
+```
+ephemeral X25519 public key (32) ‖ ML-KEM-1024 ciphertext (1568) ‖ wrapped file key (32) ‖ tag (16)
+```
+
+The wrap key is `HKDF-SHA256(ikm = ML-KEM shared secret ‖ X25519 shared secret, info = "ATV v1 recipient" ‖ ephemeral key ‖ recipient's X25519 key ‖ ML-KEM ciphertext)`; the file key is sealed with XChaCha20-Poly1305 under it with an all-zero nonce (the wrap key is new for every stanza) and header bytes 0-123 as associated data. The stanzas follow the two header frames, unencrypted, before the sealed body. **A stanza names nobody**: to open a video, an identity tries each stanza (ML-KEM decapsulation rejects implicitly, so a stanza meant for someone else simply fails to unwrap). 1 to **64** people per video. Opening: no identity file given → `IdentityRequired`; none of the stanzas opens → `NotARecipient`. A password or key file cannot be combined with people on one video (maintainer's recommendation, to keep the rules plain; the app and the CLI offer "Also lock it for me" instead, which adds the sender as a recipient).
+
+**Signatures** (flags bit 5, any locked video). After the SHA-256 that ends the body comes a **signature block** of 8,979 bytes, inside the encryption: `signer's public identity (4224) ‖ name field (64: 1 length byte, up to 63 UTF-8 bytes, zero padded) ‖ Ed25519 signature (64) ‖ ML-DSA-87 signature (4627)`. The signed message is `"ATV v1 signature" ‖ 0x00 ‖ header bytes 0-123 ‖ SHA-256 of the tar stream ‖ public identity ‖ name field`; ML-DSA also gets the context string `"ATV v1 signature"`. **Both** signatures must verify (Ed25519 with `verify_strict`), or the restore stops with `BadSignature` and writes nothing. Because the block sits inside the encryption, only people who can open the video see who signed it; the header's flag shows only that a signature exists. A signature needs a locked video (`InvalidInput` otherwise), whether locked with a password, a key file or for people. A valid signature proves the holder of that identity made the video; it does not prove who that is.
+
+**Format version 4** is written only when a video is locked for people or signed; other videos stay version 3 (Robust) or 1 (Lossless), so they still open in older builds. Version 4 uses the rules of version 3 (LDPC repair) for Robust and of version 1 for Lossless. Older ATV builds say "made by a newer version" (`UnsupportedVersion`) instead of failing oddly. The header check requires: version 4 exactly when there are recipients or a signature; the recipient count agrees with flag bit 4; the encrypted flag is set exactly when a password, a key file or recipients are used.
+
+**Core API.** `generate_identity(path, name) -> PublicIdentity`, `read_identity`, `read_public_identity`, `write_public_identity`; `EncodeOptions.recipients: Vec<PublicIdentity>` and `EncodeOptions.sign_with: Option<Identity>`; `DecodeOptions.identity: Option<Identity>`; `DecodeReport.signer: Option<Signer { name, fingerprint, public }>`; `VideoInfo.needs_identity`, `recipients`, `signed`. New errors: `IdentityRequired`, `NotARecipient`, `BadSignature`.
+
+**App.** Settings has a "My identity" card: type a name, Create Identity (choose where to keep the file), or Choose Existing; once set it shows the name and fingerprint, "Save Public File…" (the `.atvpub` to send people) and Forget (leaves the file alone). Only the file's path is stored in the app's settings. Encode's Protection card gets "Lock with: Password | People": People lists the chosen `.atvpub` files with their fingerprints (Add Person…), and "Also lock it for me" (on by default). "Sign as <name>" is available in both modes once an identity exists. Decode shows "Locked for N people" and asks for the identity file (the one in Settings is used automatically); after restoring it shows "Signed by <name> (<fingerprint>)" with the note that the name is not checked.
+
+**CLI.** `atv identity new <path.atvid> --name <name>`, `atv identity export <path.atvid> <out.atvpub>`, `atv identity show <file>`; `atv encode … --to <a.atvpub> [--to <b.atvpub>…] [--sign me.atvid]`; `atv decode … --identity me.atvid`. `atv info` shows "locked for N people" and "Signed: yes".
+
+**Checks.** Unit tests: the key sizes; identity and public files round trip and are never replaced; bad names and files refused; every recipient and only they open a video; a signature holds only for the video it signs (changed header, changed hash, changed name, flipped bits in either half, another key). Whole-video tests in memory (Lossless and Robust): two recipients each open it, a third and "no identity" are refused with nothing written, a password does not open it; signed videos name their signer; a forged signature and a signature over another hash are `BadSignature` with nothing written; a damaged stanza is `NotARecipient`; a video cut inside its stanzas is `Truncated`. Real-ffmpeg tests: Lossless locked for one person and signed, the file holds neither name; two recipients; people plus a password refused; a signed password video; a Robust video locked for people and signed, re-encoded with `-crf 28`, still opens and names its signer.
 
 ## 7. ffmpeg
 
@@ -743,6 +782,9 @@ atv encode <inputs…> -o out.mkv [--res 1080p|4k] [--mode lossless|robust] [--c
 atv decode <video> -o <folder> [--password-stdin] [--key-file k.atvkey]
 atv info   <video>
 atv keygen <path.atvkey>
+atv identity new <path.atvid> --name <name> | export <path.atvid> <out.atvpub> | show <file>
+atv encode … --to <person.atvpub>… [--sign me.atvid]      (lock for people, section 6.5)
+atv decode … --identity me.atvid
 atv measure <original> <copy>
 ```
 
@@ -782,6 +824,9 @@ Current versions on crates.io when this was written. Check for newer ones, and r
 | Checksums | `crc32fast` | 1.5.5 |
 | Secrets | `zeroize` | 1.9.1 |
 | Secure random numbers | `getrandom` | 0.4.3 |
+| Post-quantum locking (ML-KEM-1024) | `ml-kem` | 0.3.4 (not independently audited) |
+| Post-quantum signatures (ML-DSA-87) | `ml-dsa` | 0.1.2 (not independently audited) |
+| Classical halves of the hybrids | `x25519-dalek`, `ed25519-dalek` | 3.0.0, 3.0.0 |
 | Password normalisation (NFC) | `unicode-normalization` | 0.1.26 |
 | Password prompt (CLI only) | `rpassword` | 7.5.5 |
 | Ctrl-C handling (CLI only) | `ctrlc` | 3.5.2 |

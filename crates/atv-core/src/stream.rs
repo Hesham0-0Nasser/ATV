@@ -68,13 +68,15 @@ impl<R: Read> Read for HashingReader<R> {
     }
 }
 
-/// Reads a body but holds back its last 32 bytes, which are the stored hash
-/// and not part of the packed data.
+/// Reads a body but holds back its last `held` bytes, which are the stored
+/// hash (and the signature after it, when there is one) and not part of the
+/// packed data.
 ///
 /// The end of the stream is only known when it arrives, so this always keeps
-/// the newest 32 bytes in hand and releases the ones before them.
+/// the newest `held` bytes in hand and releases the ones before them.
 pub(crate) struct TrailerReader<R> {
     inner: R,
+    held: usize,
     buffer: Vec<u8>,
     start: usize,
     end: usize,
@@ -82,23 +84,24 @@ pub(crate) struct TrailerReader<R> {
 }
 
 impl<R: Read> TrailerReader<R> {
-    pub(crate) fn new(inner: R) -> Self {
+    pub(crate) fn new(inner: R, held: usize) -> Self {
         TrailerReader {
             inner,
-            buffer: vec![0u8; 64 * 1024 + HASH_LEN],
+            held,
+            buffer: vec![0u8; 64 * 1024 + held],
             start: 0,
             end: 0,
             ended: false,
         }
     }
 
-    /// The held-back hash. `None` until the stream has been read to its end,
-    /// and `None` if the whole stream was shorter than a hash.
-    pub(crate) fn trailer(&self) -> Option<[u8; HASH_LEN]> {
-        if !self.ended {
+    /// The held-back bytes. `None` until the stream has been read to its end,
+    /// and `None` if the whole stream was shorter than that.
+    pub(crate) fn trailer(&self) -> Option<&[u8]> {
+        if !self.ended || self.end - self.start != self.held {
             return None;
         }
-        self.buffer[self.start..self.end].try_into().ok()
+        Some(&self.buffer[self.start..self.end])
     }
 }
 
@@ -108,7 +111,7 @@ impl<R: Read> Read for TrailerReader<R> {
             return Ok(0);
         }
         loop {
-            let ready = (self.end - self.start).saturating_sub(HASH_LEN);
+            let ready = (self.end - self.start).saturating_sub(self.held);
             if ready > 0 {
                 let count = ready.min(out.len());
                 out[..count].copy_from_slice(&self.buffer[self.start..self.start + count]);
@@ -185,12 +188,20 @@ mod tests {
                 if total > 5000 && step < 32 {
                     continue; // same code path as the small totals, just slow
                 }
-                let mut reader = TrailerReader::new(Trickle { data: &data, step });
+                let mut reader = TrailerReader::new(Trickle { data: &data, step }, 32);
                 assert!(reader.trailer().is_none(), "not known before the end");
                 let mut front = Vec::new();
                 reader.read_to_end(&mut front).unwrap();
                 assert_eq!(front, &data[..total - 32], "total {total} step {step}");
                 assert_eq!(reader.trailer().unwrap(), &data[total - 32..]);
+                // A longer held-back part (a signature after the hash) works the same.
+                if total >= 40 {
+                    let mut long = TrailerReader::new(Trickle { data: &data, step }, 40);
+                    let mut front = Vec::new();
+                    long.read_to_end(&mut front).unwrap();
+                    assert_eq!(front, &data[..total - 40]);
+                    assert_eq!(long.trailer().unwrap(), &data[total - 40..]);
+                }
             }
         }
     }
@@ -199,7 +210,7 @@ mod tests {
     fn a_stream_shorter_than_a_hash_has_no_trailer() {
         for total in [0usize, 1, 31] {
             let data = noise(total, 3);
-            let mut reader = TrailerReader::new(&data[..]);
+            let mut reader = TrailerReader::new(&data[..], 32);
             let mut front = Vec::new();
             reader.read_to_end(&mut front).unwrap();
             assert!(front.is_empty());

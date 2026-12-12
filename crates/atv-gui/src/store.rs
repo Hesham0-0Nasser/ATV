@@ -94,6 +94,9 @@ pub struct Settings {
     /// The first-run setup wizard was finished or skipped (owner's request,
     /// 14 Nov 2026). Settings files from before it have `false`, so it shows once.
     pub setup_done: bool,
+    /// Where the person's identity file (.atvid) is. Only the path is kept
+    /// here; the secret stays in that file (spec 6.5).
+    pub identity_path: Option<PathBuf>,
 }
 
 impl Default for Settings {
@@ -114,6 +117,7 @@ impl Default for Settings {
             last_tool_check: None,
             latest_tools: Default::default(),
             setup_done: false,
+            identity_path: None,
         }
     }
 }
@@ -261,6 +265,7 @@ mod tests {
             last_tool_check: Some(1_794_560_000),
             latest_tools: [("ffmpeg".to_string(), "9.0.2".to_string())].into(),
             setup_done: true,
+            identity_path: Some(PathBuf::from("D:/keys/me.atvid")),
         };
         save_settings(&path, &settings).unwrap();
         assert_eq!(load_settings(&path), settings);

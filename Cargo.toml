@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/atv-core", "crates/atv-cli", "crates/atv-gui"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.90"
 publish = false
@@ -41,6 +41,14 @@ unicode-normalization = "0.1.26"
 ureq = "3.5.2"
 zeroize = "1.9.1"
 zstd = "0.14.3"
+# Identities (owner's decision, 5 Dec 2026): hybrid post-quantum locking
+# (ML-KEM-1024 + X25519) and signatures (ML-DSA-87 + Ed25519), spec 6.5.
+# ml-kem's "hazmat" only exposes encapsulation with caller-supplied randomness,
+# which ATV takes from the operating system like every other random value.
+ml-kem = { version = "0.3.4", default-features = false, features = ["zeroize", "hazmat"] }
+ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "zeroize"] }
+x25519-dalek = { version = "3.0.0", features = ["static_secrets"] }
+ed25519-dalek = "3.0.0"
 # Password strength: weak password-only videos are refused (owner's choice, 14 Nov 2026).
 zxcvbn = { version = "3.1.1", default-features = false }
 zip = { version = "9.5.1", default-features = false, features = ["deflate"] }
