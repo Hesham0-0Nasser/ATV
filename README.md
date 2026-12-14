@@ -70,7 +70,7 @@ atv encode <input> -o video.mp4 --mode robust --cell 8   # Robust
 atv decode video.mkv -o restored
 atv info video.mkv
 atv keygen my.atvkey
-atv identity new me.atvid --name "Your Name"           # your identity (keep it private)
+atv identity new me.atvid --name "Your Name" --passphrase   # your identity, locked with a passphrase
 atv identity export me.atvid me.atvpub                 # the public file to share
 atv encode <input> -o v.mkv --to friend.atvpub --sign me.atvid   # lock for a friend, signed
 atv decode v.mkv -o restored --identity me.atvid

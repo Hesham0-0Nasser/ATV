@@ -16,9 +16,7 @@
 //! Nothing here logs, prints or stores a secret, and no error contains one.
 
 use std::fmt;
-use std::fs;
-use std::io::{self, Write};
-use std::path::Path;
+use std::io;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -32,12 +30,12 @@ use sha2::{Digest, Sha256};
 use x25519_dalek::{PublicKey as XPublic, StaticSecret as XSecret};
 use zeroize::Zeroizing;
 
-use crate::crypto::{Key, hex_digit, hex_value, random_bytes};
+use crate::crypto::{Key, hex_digit, random_bytes};
 use crate::error::AtvError;
 use crate::format::header::{HEADER_BODY_LEN, HEADER_LEN};
 
-const SECRET_LEN: usize = 32;
-const ID_MAGIC: &str = "ATV-ID-1";
+pub(crate) const SECRET_LEN: usize = 32;
+pub(crate) const ID_MAGIC: &str = "ATV-ID-1";
 const PUB_MAGIC: &str = "ATV-PUB-1";
 
 const X25519_LEN: usize = 32;
@@ -67,8 +65,8 @@ const WRAP_INFO: &[u8] = b"ATV v1 recipient";
 const SIGNATURE_CONTEXT: &[u8] = b"ATV v1 signature";
 
 /// Your identity: the secret that opens videos locked for you and signs as you.
-/// Kept in an `.atvid` file, which must stay private: anyone with the file can
-/// open what is sent to you and sign as you (owner's decision: no passphrase).
+/// Kept in an `.atvid` file (see `identity_file`): plain, locked with a
+/// passphrase, or sealed by the phone's secure hardware.
 #[derive(Clone)]
 pub struct Identity {
     name: String,
@@ -131,6 +129,15 @@ fn subkey<const N: usize>(
 }
 
 impl Identity {
+    pub(crate) fn from_secret(name: String, secret: Zeroizing<[u8; SECRET_LEN]>) -> Identity {
+        Identity { name, secret }
+    }
+
+    /// The 32-byte secret, for the code that stores it.
+    pub(crate) fn secret(&self) -> &[u8; SECRET_LEN] {
+        &self.secret
+    }
+
     pub fn name(&self) -> &str {
         &self.name
     }
@@ -165,7 +172,8 @@ impl Identity {
         })
     }
 
-    fn to_text(&self) -> Zeroizing<String> {
+    /// The text of a plain (format 1) `.atvid` file.
+    pub(crate) fn to_text(&self) -> Zeroizing<String> {
         let mut text = Zeroizing::new(String::new());
         text.push_str(ID_MAGIC);
         text.push_str("\nname: ");
@@ -263,7 +271,7 @@ impl PublicIdentity {
 }
 
 /// A name: trimmed, 1 to 63 bytes of UTF-8, no control characters.
-fn check_name(name: &str) -> Result<String, AtvError> {
+pub(crate) fn check_name(name: &str) -> Result<String, AtvError> {
     let name = name.trim();
     if name.is_empty() {
         return Err(AtvError::invalid("an identity needs a name"));
@@ -277,105 +285,6 @@ fn check_name(name: &str) -> Result<String, AtvError> {
         return Err(AtvError::invalid("a name cannot hold control characters"));
     }
     Ok(name.to_string())
-}
-
-/// Write `text` to a new file that is never replaced, readable by its owner
-/// only on macOS and Linux.
-fn write_new(path: &Path, text: &str, what: &str) -> Result<(), AtvError> {
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(path).map_err(|error| {
-        if error.kind() == io::ErrorKind::AlreadyExists {
-            AtvError::invalid(format!(
-                "{} already exists; {what} is never replaced, choose a new name",
-                path.display()
-            ))
-        } else {
-            AtvError::Io(error)
-        }
-    })?;
-    file.write_all(text.as_bytes())?;
-    file.sync_all()?;
-    Ok(())
-}
-
-/// Read a small text file (identities and public identities are under 7 KB).
-fn read_small(path: &Path, what: &str) -> Result<Zeroizing<String>, AtvError> {
-    let cannot =
-        |error: io::Error| AtvError::invalid(format!("cannot read {}: {error}", path.display()));
-    let not_one = || AtvError::invalid(format!("{} is not {what}", path.display()));
-    if fs::metadata(path).map_err(cannot)?.len() > 16 * 1024 {
-        return Err(not_one());
-    }
-    let bytes = Zeroizing::new(fs::read(path).map_err(cannot)?);
-    let text = std::str::from_utf8(&bytes).map_err(|_| not_one())?;
-    Ok(Zeroizing::new(text.to_string()))
-}
-
-/// Create a new identity named `name` and save it to `path` (an `.atvid`
-/// file, never replaced). Returns its public identity to share.
-pub fn generate_identity(path: &Path, name: &str) -> Result<PublicIdentity, AtvError> {
-    let identity = Identity {
-        name: check_name(name)?,
-        secret: Zeroizing::new(random_bytes()?),
-    };
-    let public = identity.public()?;
-    write_new(path, &identity.to_text(), "an identity")?;
-    Ok(public)
-}
-
-/// Read an identity from its `.atvid` file.
-pub fn read_identity(path: &Path) -> Result<Identity, AtvError> {
-    let text = read_small(path, "an ATV identity (.atvid)")?;
-    let not_one = || {
-        AtvError::invalid(format!(
-            "{} is not an ATV identity (.atvid)",
-            path.display()
-        ))
-    };
-    let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
-    if lines.next() != Some(ID_MAGIC) {
-        return Err(not_one());
-    }
-    let name = lines
-        .next()
-        .and_then(|line| line.strip_prefix("name:"))
-        .ok_or_else(not_one)?;
-    let hex = lines
-        .next()
-        .and_then(|line| line.strip_prefix("secret:"))
-        .ok_or_else(not_one)?
-        .trim()
-        .as_bytes();
-    if hex.len() != 2 * SECRET_LEN || lines.next().is_some() {
-        return Err(not_one());
-    }
-    let mut secret = Zeroizing::new([0u8; SECRET_LEN]);
-    for (byte, pair) in secret.iter_mut().zip(hex.chunks_exact(2)) {
-        let high = hex_value(pair[0]).ok_or_else(not_one)?;
-        let low = hex_value(pair[1]).ok_or_else(not_one)?;
-        *byte = high << 4 | low;
-    }
-    Ok(Identity {
-        name: check_name(name)?,
-        secret,
-    })
-}
-
-/// Read a public identity from its `.atvpub` file.
-pub fn read_public_identity(path: &Path) -> Result<PublicIdentity, AtvError> {
-    let text = read_small(path, "an ATV public identity (.atvpub)")?;
-    PublicIdentity::from_text(&text)
-}
-
-/// Save a public identity as an `.atvpub` file (never replaced).
-pub fn write_public_identity(path: &Path, public: &PublicIdentity) -> Result<(), AtvError> {
-    write_new(path, &public.to_text(), "a public identity file")
 }
 
 // ------------------------------------------------------------- recipients
@@ -625,7 +534,12 @@ pub(crate) fn verify(
 mod tests {
     use super::*;
     use crate::format::header::Header;
+    use crate::identity_file::{
+        generate_identity, read_identity, read_public_identity, write_public_identity,
+    };
     use crate::types::Mode;
+    use std::fs;
+    use std::path::Path;
 
     fn new_identity(dir: &Path, name: &str) -> (Identity, PublicIdentity) {
         let path = dir.join(format!("{name}.atvid"));

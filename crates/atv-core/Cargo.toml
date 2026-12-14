@@ -32,6 +32,9 @@ zip.workspace = true
 zstd.workspace = true
 zxcvbn.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
 [dev-dependencies]
 tempfile.workspace = true
 

@@ -46,6 +46,20 @@ pub enum AtvError {
     #[error("this video is locked for specific people: choose your identity file (.atvid)")]
     IdentityRequired,
 
+    /// The identity file is locked (a passphrase, or a phone's secure
+    /// hardware) and was not unlocked.
+    #[error("this identity file is locked: enter its passphrase to use it")]
+    IdentityLocked,
+
+    /// The passphrase does not open the identity file.
+    #[error("wrong passphrase for this identity file")]
+    WrongPassphrase,
+
+    /// A new identity passphrase is too easy to guess. It alone protects a
+    /// copied identity file, so it must be as strong as a video's only password.
+    #[error("this passphrase is too easy to guess: use a longer phrase")]
+    WeakPassphrase,
+
     /// The video is locked for people, and the identity given is not one of them.
     #[error("this video was locked for other people, not for your identity")]
     NotARecipient,

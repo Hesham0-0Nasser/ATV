@@ -49,6 +49,10 @@ Every copy restores to `data-v3.bin` exactly (matching SHA-256). Wrong bits are 
 
 The 720p and 1080p copies are smaller than the 4K original; ATV scales them back before reading.
 
+## Identity file (format 2)
+
+`identity/locked.atvid` is a passphrase-locked identity file (docs/project-spec.md 6.5), made with a fixed salt (`00…0f`) and nonce (`a0…b7`) so the bytes can be checked. Its passphrase is `violet harbour lantern seventeen`; opening it must give the secret in `identity/secret.hex` and the fingerprint `ATV-0D10-7E65-1464-B81D-04E2`. The test `identity_file::format_2_test_vector` checks both ways, and it was also checked against Python's argon2-cffi, cryptography and PyCryptodome.
+
 ## Check it yourself
 
 ```

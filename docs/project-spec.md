@@ -383,7 +383,7 @@ Maintainer's decisions (5 Dec 2026): add **public-key locking** (a video that on
 
 **Identity.** One random 32-byte secret, kept in an `.atvid` file. Four keys come from it with `HKDF-SHA256(salt = "ATV identity v1", ikm = secret, info = label)`: `ml-kem-1024` (64 bytes, the ML-KEM seed), `x25519`, `ed25519` and `ml-dsa-87` (32 bytes each). The public identity is `X25519 key (32) ‖ ML-KEM-1024 key (1568) ‖ Ed25519 key (32) ‖ ML-DSA-87 key (2592)` = **4,224 bytes**, shared as an `.atvpub` file. Its **fingerprint** is `ATV-XXXX-XXXX-XXXX-XXXX-XXXX`: the first 80 bits of the SHA-256 of those 4,224 bytes, in four-letter groups (a name is not part of it). People compare fingerprints in person or by phone; the app shows it next to every identity and every signer.
 
-Files (plain text, never replaced: they are created with "must not exist", readable by the current user only on macOS and Linux):
+Files (plain text, never replaced: they are created with "must not exist", readable by the current user only: mode 0600 on macOS and Linux, an access list with only the current user on Windows):
 
 ```
 ATV-ID-1                      ATV-PUB-1
@@ -391,7 +391,24 @@ name: <up to 63 bytes>        name: <up to 63 bytes>
 secret: <64 hex characters>   key: <base64 of the 4,224 bytes>
 ```
 
-**The decision to have no passphrase** (maintainer's choice over the recommended passphrase): anyone who gets a copy of the `.atvid` file can open every video locked for that person and sign as them; losing the file loses access for good, and there is no recovery. The app says both next to the Create button. The file is read into memory only while a job runs, and its secret is wiped when dropped. Names are the person's own choice and **are not checked**: only the fingerprint identifies someone.
+**Protecting the identity file (14 Dec 2026, maintainer's decision: "make it what you recommend").** A format 1 file has no passphrase: anyone who gets a copy can open every video locked for that person and sign as them. So the secret can now be kept in a **format 2** file instead, locked one of two ways. On computers, an **optional passphrase**; on phones, the phone's own key storage (iPhone Keychain / Secure Enclave, Android Keystore), unlocked with Face ID or a fingerprint. Format 1 files are still read and written, and a format 1 file can be locked later (and a lock removed) without changing the identity or its fingerprint. Losing the file, or forgetting its passphrase, loses access for good: there is no recovery, and the app says so next to the passphrase. Names are the person's own choice and **are not checked**: only the fingerprint identifies someone.
+
+```
+ATV-ID-2                                      ATV-ID-2
+name: <up to 63 bytes>                        name: <up to 63 bytes>
+fingerprint: ATV-XXXX-XXXX-XXXX-XXXX-XXXX     fingerprint: ATV-XXXX-XXXX-XXXX-XXXX-XXXX
+lock: passphrase                              lock: device
+argon2id: <m KiB> <t> <p>                     sealed: <base64, up to 4 KB>
+salt: <32 hex characters>
+nonce: <48 hex characters>
+secret: <96 hex characters>
+```
+
+- **Passphrase.** Normalised to Unicode NFC. `key = HKDF-SHA256(ikm = Argon2id(passphrase, salt, m, t, p), info = "ATV identity file v2")`, with the same Argon2id defaults as videos (64 MiB, 3, 4) and the same limits on what a file may ask for (6.3). The 32-byte secret is sealed with XChaCha20-Poly1305 under that key, the random 24-byte nonce, and as associated data every line before `secret:` exactly as written (each with its `\n`), so the name, fingerprint and settings cannot be changed without the passphrase. `secret` is the 48 sealed bytes in hex. After opening, the fingerprint is computed again and must match. A passphrase must score as strong as a video's only password (6.4); a wrong one is `WrongPassphrase`.
+- **Device.** `sealed` is whatever the phone's key storage returned when asked to seal the secret, through the `DeviceKeystore` trait (`seal`, `open`). The key never leaves the phone's secure hardware, so such a file opens only on the phone that made it; to move an identity, unlock it there and save a passphrase copy. The phone app does not exist yet, so no adapter is in the code; when it does: on Android, the official `tauri-plugin-biometric` (its `biometric_cipher` keeps an AES key in the Android Keystore that only a strong fingerprint or face unlock can use); on iPhone, that plugin can only ask for Face ID, so a small Swift bridge keeps a Secure Enclave key in the Keychain, usable only after Face ID or Touch ID.
+- **Reading.** `inspect_identity` reads the name, fingerprint and lock without any secret. `read_identity` opens a format 1 file and returns `IdentityLocked` for a format 2 one; `unlock_identity(path, passphrase)` and `open_identity_on_device(path, keystore)` open those. Every line must be present, in order, with nothing extra; anything else is refused.
+- **Changing the lock.** `relock_identity(path, identity, lock)` (the identity must already be unlocked, and must be the one in the file) writes the new file beside the old one and renames it over it in one step, so a crash leaves the old file or the new one, never half of one.
+- **In the app.** Once unlocked, the identity stays in memory (wiped when dropped) until ATV closes, "Lock Now" is pressed, or 15 minutes pass without use. A test vector is in `test-vectors/identity/`.
 
 **Locking for people** (format version 4, header byte 9 = number of recipients, flags bit 4). The video gets a random 32-byte *file key*; the stream key is `HKDF-SHA256(salt = header salt, ikm = file key, info = "ATV v1 stream key")`, so the body is sealed exactly as in 6.2. For each recipient a **stanza** of 1,648 bytes holds the file key:
 
@@ -405,11 +422,11 @@ The wrap key is `HKDF-SHA256(ikm = ML-KEM shared secret ‖ X25519 shared secret
 
 **Format version 4** is written only when a video is locked for people or signed; other videos stay version 3 (Robust) or 1 (Lossless), so they still open in older builds. Version 4 uses the rules of version 3 (LDPC repair) for Robust and of version 1 for Lossless. Older ATV builds say "made by a newer version" (`UnsupportedVersion`) instead of failing oddly. The header check requires: version 4 exactly when there are recipients or a signature; the recipient count agrees with flag bit 4; the encrypted flag is set exactly when a password, a key file or recipients are used.
 
-**Core API.** `generate_identity(path, name) -> PublicIdentity`, `read_identity`, `read_public_identity`, `write_public_identity`; `EncodeOptions.recipients: Vec<PublicIdentity>` and `EncodeOptions.sign_with: Option<Identity>`; `DecodeOptions.identity: Option<Identity>`; `DecodeReport.signer: Option<Signer { name, fingerprint, public }>`; `VideoInfo.needs_identity`, `recipients`, `signed`. New errors: `IdentityRequired`, `NotARecipient`, `BadSignature`.
+**Core API.** `generate_identity(path, name) -> PublicIdentity`, `create_identity(path, name, LockWith)`, `inspect_identity`, `read_identity`, `unlock_identity`, `open_identity_on_device`, `relock_identity`, `write_identity`, `read_public_identity`, `write_public_identity`; `EncodeOptions.recipients: Vec<PublicIdentity>` and `EncodeOptions.sign_with: Option<Identity>`; `DecodeOptions.identity: Option<Identity>`; `DecodeReport.signer: Option<Signer { name, fingerprint, public }>`; `VideoInfo.needs_identity`, `recipients`, `signed`. New errors: `IdentityRequired`, `NotARecipient`, `BadSignature`, `IdentityLocked`, `WrongPassphrase`, `WeakPassphrase`.
 
-**App.** Settings has a "My identity" card: type a name, Create Identity (choose where to keep the file), or Choose Existing; once set it shows the name and fingerprint, "Save Public File…" (the `.atvpub` to send people) and Forget (leaves the file alone). Only the file's path is stored in the app's settings. Encode's Protection card gets "Lock with: Password | People": People lists the chosen `.atvpub` files with their fingerprints (Add Person…), and "Also lock it for me" (on by default). "Sign as <name>" is available in both modes once an identity exists. Decode shows "Locked for N people" and asks for the identity file (the one in Settings is used automatically); after restoring it shows "Signed by <name> (<fingerprint>)" with the note that the name is not checked.
+**App.** Settings has a "My identity" card: type a name and an optional passphrase (typed twice), Create Identity (choose where to keep the file), or Choose Existing; once set it shows the name, fingerprint and whether it is locked, Add Passphrase or Change / Remove Passphrase and Lock Now, "Save Public File…" (the `.atvpub` to send people) and Forget (leaves the file alone). Only the file's path is stored in the app's settings. Encode's Protection card gets "Lock with: Password | People": People lists the chosen `.atvpub` files with their fingerprints (Add Person…), and "Also lock it for me" (on by default). "Sign as <name>" is available in both modes once an identity exists. Decode shows "Locked for N people" and asks for the identity file (the one in Settings is used automatically); after restoring it shows "Signed by <name> (<fingerprint>)" with the note that the name is not checked.
 
-**CLI.** `atv identity new <path.atvid> --name <name>`, `atv identity export <path.atvid> <out.atvpub>`, `atv identity show <file>`; `atv encode … --to <a.atvpub> [--to <b.atvpub>…] [--sign me.atvid]`; `atv decode … --identity me.atvid`. `atv info` shows "locked for N people" and "Signed: yes".
+**CLI.** `atv identity new <path.atvid> --name <name> [--passphrase]`, `atv identity passphrase <path.atvid> [--remove]`, `atv identity export <path.atvid> <out.atvpub>`, `atv identity show <file>` (a locked file asks for its passphrase at the terminal when it is used); `atv encode … --to <a.atvpub> [--to <b.atvpub>…] [--sign me.atvid]`; `atv decode … --identity me.atvid`. `atv info` shows "locked for N people" and "Signed: yes".
 
 **Checks.** Unit tests: the key sizes; identity and public files round trip and are never replaced; bad names and files refused; every recipient and only they open a video; a signature holds only for the video it signs (changed header, changed hash, changed name, flipped bits in either half, another key). Whole-video tests in memory (Lossless and Robust): two recipients each open it, a third and "no identity" are refused with nothing written, a password does not open it; signed videos name their signer; a forged signature and a signature over another hash are `BadSignature` with nothing written; a damaged stanza is `NotARecipient`; a video cut inside its stanzas is `Truncated`. Real-ffmpeg tests: Lossless locked for one person and signed, the file holds neither name; two recipients; people plus a password refused; a signed password video; a Robust video locked for people and signed, re-encoded with `-crf 28`, still opens and names its signer.
 
@@ -782,7 +799,7 @@ atv encode <inputs…> -o out.mkv [--res 1080p|4k] [--mode lossless|robust] [--c
 atv decode <video> -o <folder> [--password-stdin] [--key-file k.atvkey]
 atv info   <video>
 atv keygen <path.atvkey>
-atv identity new <path.atvid> --name <name> | export <path.atvid> <out.atvpub> | show <file>
+atv identity new <path.atvid> --name <name> [--passphrase] | passphrase <path.atvid> [--remove] | export <path.atvid> <out.atvpub> | show <file>
 atv encode … --to <person.atvpub>… [--sign me.atvid]      (lock for people, section 6.5)
 atv decode … --identity me.atvid
 atv measure <original> <copy>

@@ -523,16 +523,20 @@
               <div class="hint" style="padding-bottom:8px">Lets people lock videos for you, and lets you sign videos. Post-quantum: ML-KEM-1024 and ML-DSA-87, each with a classical key beside it.</div>
               <div id="identity-none">
                 <div class="field"><input id="identity-name" type="text" maxlength="63" placeholder="Your name (shown on videos you sign)" spellcheck="false" aria-label="Your name"></div>
+                <div class="field" style="margin-top:8px"><input id="identity-pass" type="password" placeholder="Passphrase (optional, recommended)" autocomplete="new-password" spellcheck="false" aria-label="Passphrase"></div>
+                <div class="field" id="identity-pass2-field" style="margin-top:8px" hidden><input id="identity-pass2" type="password" placeholder="Type the passphrase again" autocomplete="new-password" spellcheck="false" aria-label="Type the passphrase again"><span class="ok" id="identity-pass-match" hidden><span data-icon="check" data-size="13" data-stroke="2"></span>Matches</span></div>
+                <div class="hint" id="identity-pass-hint" style="margin-top:4px" hidden></div>
                 <div class="row" style="gap:8px; margin-top:10px"><button class="btn small" data-action="create-identity" id="identity-create">Create Identity…</button><button class="btn small" data-action="choose-identity">Choose Existing…</button></div>
               </div>
               <div id="identity-have" hidden>
                 <div class="row" style="padding:6px 0"><span class="label" style="font-weight:600" id="identity-shown-name"></span></div>
                 <div class="mono" style="font-size:12px; user-select:text" id="identity-fingerprint"></div>
                 <div class="hint" style="margin-top:4px">Check this fingerprint with the other person, in person or by phone, so you know the file really is theirs.</div>
-                <div class="row" style="gap:8px; margin-top:10px"><button class="btn small" data-action="export-identity">Save Public File…</button><button class="btn small" data-action="forget-identity">Forget</button></div>
+                <div class="row" style="gap:6px; margin-top:8px"><span data-icon="key" data-size="13"></span><span class="hint" id="identity-lock-state"></span></div>
+                <div class="row" style="gap:8px; margin-top:10px; flex-wrap:wrap"><button class="btn small" data-action="export-identity">Save Public File…</button><button class="btn small" data-action="identity-add-pass" id="identity-add-pass">Add Passphrase…</button><button class="btn small" data-action="identity-change-pass" id="identity-change-pass" hidden>Change Passphrase…</button><button class="btn small" data-action="identity-remove-pass" id="identity-remove-pass" hidden>Remove Passphrase…</button><button class="btn small" data-action="identity-lock-now" id="identity-lock-now" hidden>Lock Now</button><button class="btn small" data-action="forget-identity">Forget</button></div>
               </div>
               <div class="field-error" id="identity-error" style="margin-top:8px" hidden><span data-icon="error-circle" data-size="14"></span><span id="identity-error-text"></span></div>
-              <div class="note" style="margin-top:12px"><span data-icon="info" data-size="14"></span><span>The identity file holds your secret and is not protected by a password. Keep it private: anyone who has it can open videos locked for you and sign as you. Back it up, because a lost file cannot be recovered.</span></div>
+              <div class="note" style="margin-top:12px"><span data-icon="info" data-size="14"></span><span>The identity file holds your secret. With a passphrase, a copy of the file is useless without it. Without one, anyone who has the file can open videos locked for you and sign as you. If you forget the passphrase, nobody can open the identity again, not even ATV. Back up the file, because a lost file cannot be recovered either.</span></div>
             </div>
             <div class="card pad" id="tools-card">
               <div class="row" style="padding:12px 0 2px"><span class="label" style="font-weight:600">Tools</span><span class="caption-text" id="tools-checked"></span><button class="btn small" data-action="wz-again" id="wz-again">Run Setup</button><button class="btn small" data-action="tools-check" id="tools-check">Check for Updates</button></div>
@@ -581,6 +585,20 @@
         <div class="hint">Release anywhere in this area.</div>
       </div>
     </main>
+  </div>
+
+  <!-- Passphrase dialog: unlock the identity, or add, change or remove its passphrase -->
+  <div class="scrim" id="pass-dialog" hidden>
+    <form class="dialog" id="pass-form" role="dialog" aria-modal="true" aria-labelledby="pass-title" aria-describedby="pass-body">
+      <div class="title" id="pass-title"></div>
+      <div class="body" id="pass-body"></div>
+      <div class="field" id="pass-current-field" style="margin-top:8px"><input id="pass-current" type="password" autocomplete="current-password" spellcheck="false" placeholder="Passphrase" aria-label="Passphrase"></div>
+      <div class="field" id="pass-new-field" style="margin-top:8px"><input id="pass-new" type="password" autocomplete="new-password" spellcheck="false" placeholder="New passphrase" aria-label="New passphrase"></div>
+      <div class="field" id="pass-new2-field" style="margin-top:8px"><input id="pass-new2" type="password" autocomplete="new-password" spellcheck="false" placeholder="Type it again" aria-label="Type the new passphrase again"><span class="ok" id="pass-match" hidden><span data-icon="check" data-size="13" data-stroke="2"></span>Matches</span></div>
+      <div class="hint" id="pass-strength" hidden></div>
+      <div class="field-error" id="pass-error" style="margin-top:6px" hidden><span data-icon="error-circle" data-size="14"></span><span id="pass-error-text"></span></div>
+      <div class="actions"><button class="btn" type="button" id="pass-cancel" data-action="pass-cancel">Cancel</button><button class="btn primary" type="submit" id="pass-go"></button></div>
+    </form>
   </div>
 
   <!-- Confirm dialog -->
