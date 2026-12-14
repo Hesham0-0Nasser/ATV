@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use atv_core::{
     AtvError, CancelToken, DecodeOptions, DecodeReport, DownloadProgress, EncodeOptions,
@@ -45,7 +46,21 @@ pub struct Shared {
     /// The background measurement of the Encode items' compressed size, if
     /// one is running. A new one, or starting an encode, stops it.
     pub measure: Mutex<Option<CancelToken>>,
+    /// The person's identity, once unlocked with its passphrase. Kept in
+    /// memory only (wiped when dropped) until the app closes, "Lock Now", or
+    /// [`UNLOCK_TIMEOUT`] without use.
+    pub unlocked: Mutex<Option<Unlocked>>,
 }
+
+/// An identity unlocked with its passphrase, and where its file is.
+pub struct Unlocked {
+    path: PathBuf,
+    identity: atv_core::Identity,
+    last_used: Instant,
+}
+
+/// How long an unlocked identity stays unlocked without being used.
+const UNLOCK_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
 impl Shared {
     pub fn load() -> Self {
@@ -68,6 +83,7 @@ impl Shared {
             job: Mutex::new(None),
             quit_after_job: AtomicBool::new(false),
             measure: Mutex::new(None),
+            unlocked: Mutex::new(None),
         }
     }
 
@@ -86,6 +102,39 @@ impl Shared {
 
     pub fn job_running(&self) -> bool {
         lock(&self.job).is_some()
+    }
+
+    /// The identity in the file at `path`, ready to use: read as it is when
+    /// it has no passphrase, or the one unlocked earlier in this session.
+    /// `IdentityLocked` when it has a passphrase and is not unlocked: the
+    /// page then asks for the passphrase and tries again.
+    fn identity_at(&self, path: &Path) -> Result<atv_core::Identity, AtvError> {
+        {
+            let mut unlocked = lock(&self.unlocked);
+            if unlocked
+                .as_ref()
+                .is_some_and(|held| held.last_used.elapsed() >= UNLOCK_TIMEOUT)
+            {
+                *unlocked = None;
+            }
+            if let Some(held) = unlocked.as_mut().filter(|held| held.path == path) {
+                held.last_used = Instant::now();
+                return Ok(held.identity.clone());
+            }
+        }
+        atv_core::read_identity(path)
+    }
+
+    fn keep_unlocked(&self, path: PathBuf, identity: atv_core::Identity) {
+        *lock(&self.unlocked) = Some(Unlocked {
+            path,
+            identity,
+            last_used: Instant::now(),
+        });
+    }
+
+    fn forget_unlocked(&self) {
+        *lock(&self.unlocked) = None;
     }
 
     pub fn cancel_job(&self) {
@@ -167,28 +216,55 @@ pub struct IdentityView {
     name: String,
     fingerprint: String,
     path: String,
+    /// The file is locked with a passphrase.
+    locked: bool,
 }
 
+/// Read from the file without its secret, so a locked file needs no passphrase.
 fn identity_view(path: &Path) -> Result<IdentityView, AtvError> {
-    let public = atv_core::read_identity(path)?.public()?;
+    let info = atv_core::inspect_identity(path)?;
     Ok(IdentityView {
-        name: public.name().to_string(),
-        fingerprint: public.fingerprint(),
+        name: info.name,
+        fingerprint: info.fingerprint,
         path: path_text(path),
+        locked: info.lock != atv_core::IdentityLock::Open,
     })
+}
+
+/// A passphrase from the page: `None` when the box was left empty.
+fn passphrase(text: Option<String>) -> Option<SecretString> {
+    text.filter(|text| !text.is_empty()).map(SecretString::new)
 }
 
 /// Remember which identity file is the person's own.
 fn remember_identity(state: &Shared, path: Option<PathBuf>) {
+    state.forget_unlocked();
     lock(&state.settings).identity_path = path;
     state.save_settings();
 }
 
 /// Make a new identity: ask where to keep the file, then create it. The file
-/// holds the secret and is never replaced (spec 6.5).
+/// holds the secret and is never replaced (spec 6.5). With a passphrase the
+/// secret in the file is locked with it, and the new identity stays unlocked
+/// for this session.
 #[tauri::command]
-pub async fn create_identity(app: AppHandle, name: String) -> Result<Option<IdentityView>, String> {
+pub async fn create_identity(
+    app: AppHandle,
+    name: String,
+    passphrase: Option<String>,
+) -> Result<Option<IdentityView>, String> {
+    // Refuse a weak passphrase before asking where to save.
+    if passphrase
+        .as_deref()
+        .is_some_and(|text| !text.is_empty() && !atv_core::password_strength(text).enough)
+    {
+        let view = messages::explain(&AtvError::WeakPassphrase);
+        return Err(format!("{}. {}", view.title, view.text));
+    }
+    let passphrase = self::passphrase(passphrase);
+    let handle = app.clone();
     let picked = blocking(move || {
+        let app = handle;
         let start = directories::UserDirs::new()
             .and_then(|dirs| dirs.document_dir().map(Path::to_path_buf))
             .unwrap_or_else(|| lock(&app.state::<Shared>().settings).output_folder());
@@ -208,9 +284,27 @@ pub async fn create_identity(app: AppHandle, name: String) -> Result<Option<Iden
     } else {
         path
     };
-    atv_core::generate_identity(&path, &name)
-        .map_err(|error| messages::capitalise(&error.to_string()))?;
-    Ok(Some(finish_identity(path)?))
+    let made = blocking(move || {
+        let lock_with = match &passphrase {
+            Some(secret) => atv_core::LockWith::Passphrase(secret),
+            None => atv_core::LockWith::Nothing,
+        };
+        atv_core::create_identity(&path, &name, lock_with)?;
+        let identity = match &passphrase {
+            Some(secret) => Some(atv_core::unlock_identity(&path, secret)?),
+            None => None,
+        };
+        Ok::<_, AtvError>((path, identity))
+    })
+    .await?;
+    let (path, identity) = made.map_err(|error| messages::capitalise(&error.to_string()))?;
+    let view = finish_identity(path.clone())?;
+    let state = app.state::<Shared>();
+    remember_identity(&state, Some(path.clone()));
+    if let Some(identity) = identity {
+        state.keep_unlocked(path, identity);
+    }
+    Ok(Some(view))
 }
 
 fn finish_identity(path: PathBuf) -> Result<IdentityView, String> {
@@ -245,18 +339,94 @@ pub fn forget_identity(state: State<'_, Shared>) -> SettingsView {
     settings_view(&settings)
 }
 
-/// Save the public part of the person's identity, to send to people who want
-/// to lock videos for them.
+/// A plain message as an error the page can show.
+fn plain_error(message: impl Into<String>) -> ErrorView {
+    messages::explain(&AtvError::InvalidInput {
+        message: message.into(),
+    })
+}
+
+fn own_identity_path(state: &Shared) -> Result<PathBuf, ErrorView> {
+    lock(&state.settings)
+        .identity_path
+        .clone()
+        .ok_or_else(|| plain_error("Set up your identity first."))
+}
+
+/// Unlock the person's identity with its passphrase for this session.
+/// `wrong_passphrase` when it does not match. Argon2id takes a moment, so
+/// this runs off the main thread.
 #[tauri::command]
-pub async fn export_public_identity(app: AppHandle) -> Result<Option<String>, String> {
+pub async fn unlock_identity(app: AppHandle, passphrase: String) -> Result<(), ErrorView> {
+    let passphrase = SecretString::new(passphrase);
     blocking(move || {
-        let path = lock(&app.state::<Shared>().settings)
-            .identity_path
-            .clone()
-            .ok_or_else(|| "Set up your identity first.".to_string())?;
-        let public = atv_core::read_identity(&path)
+        let state = app.state::<Shared>();
+        let path = own_identity_path(&state)?;
+        let identity = atv_core::unlock_identity(&path, &passphrase)
+            .map_err(|error| messages::explain(&error))?;
+        state.keep_unlocked(path, identity);
+        Ok(())
+    })
+    .await
+    .map_err(plain_error)?
+}
+
+/// Lock the identity again now: the next use asks for the passphrase.
+#[tauri::command]
+pub fn lock_identity_now(state: State<'_, Shared>) {
+    state.forget_unlocked();
+}
+
+/// Add, change or remove the passphrase of the person's identity file.
+/// `current` is needed when the file has one, `new` empty removes it.
+/// The file is replaced in one step and stays readable by its owner only.
+#[tauri::command]
+pub async fn set_identity_passphrase(
+    app: AppHandle,
+    current: Option<String>,
+    new: Option<String>,
+) -> Result<SettingsView, ErrorView> {
+    let current = passphrase(current);
+    let new = passphrase(new);
+    blocking(move || {
+        let state = app.state::<Shared>();
+        let path = own_identity_path(&state)?;
+        let explain = |error: AtvError| messages::explain(&error);
+        let identity = match &current {
+            Some(secret) => atv_core::unlock_identity(&path, secret),
+            None => atv_core::read_identity(&path),
+        }
+        .map_err(explain)?;
+        let lock_with = match &new {
+            Some(secret) => atv_core::LockWith::Passphrase(secret),
+            None => atv_core::LockWith::Nothing,
+        };
+        atv_core::relock_identity(&path, &identity, lock_with).map_err(explain)?;
+        // Just typed, so it stays unlocked until the usual timeout.
+        if new.is_some() {
+            state.keep_unlocked(path, identity);
+        } else {
+            state.forget_unlocked();
+        }
+        let settings = lock(&state.settings);
+        Ok(settings_view(&settings))
+    })
+    .await
+    .map_err(plain_error)?
+}
+
+/// Save the public part of the person's identity, to send to people who want
+/// to lock videos for them. A locked identity must be unlocked first: the
+/// file keeps only the fingerprint readable.
+#[tauri::command]
+pub async fn export_public_identity(app: AppHandle) -> Result<Option<String>, ErrorView> {
+    blocking(move || {
+        let state = app.state::<Shared>();
+        let path = own_identity_path(&state)?;
+        let public = state
+            .identity_at(&path)
             .and_then(|identity| identity.public())
-            .map_err(|error| messages::capitalise(&error.to_string()))?;
+            .map_err(|error| messages::explain(&error))?;
         let start = directories::UserDirs::new()
             .and_then(|dirs| dirs.document_dir().map(Path::to_path_buf))
             .unwrap_or_else(|| lock(&app.state::<Shared>().settings).output_folder());
@@ -278,10 +448,11 @@ pub async fn export_public_identity(app: AppHandle) -> Result<Option<String>, St
             target
         };
         atv_core::write_public_identity(&target, &public)
-            .map_err(|error| messages::capitalise(&error.to_string()))?;
+            .map_err(|error| messages::explain(&error))?;
         Ok(Some(files::display_name(&target)))
     })
-    .await?
+    .await
+    .map_err(plain_error)?
 }
 
 /// A person a video can be locked for.
@@ -902,7 +1073,8 @@ pub fn start_encode(
                 message: "set up your identity first".to_string(),
             })
         })?;
-        atv_core::read_identity(path)
+        state
+            .identity_at(path)
             .map(Some)
             .map_err(|error| messages::explain(&error))
     };
@@ -1327,7 +1499,7 @@ pub fn start_decode(
     let identity = request
         .identity
         .as_deref()
-        .map(|path| atv_core::read_identity(Path::new(path)))
+        .map(|path| state.identity_at(Path::new(path)))
         .transpose()
         .map_err(|error| messages::explain(&error))?;
     let video = PathBuf::from(&request.video);

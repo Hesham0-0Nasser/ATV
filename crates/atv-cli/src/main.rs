@@ -9,8 +9,9 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use atv_core::{
-    AtvError, CancelToken, Cell, DecodeOptions, EncodeOptions, Event, FfmpegTools, Mode,
-    Protection, Resolution, SecretString, Stage, VideoInfo, write_public_identity,
+    AtvError, CancelToken, Cell, DecodeOptions, EncodeOptions, Event, FfmpegTools, Identity,
+    IdentityLock, LockWith, Mode, Protection, Resolution, SecretString, Stage, VideoInfo,
+    write_public_identity,
 };
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
@@ -68,6 +69,19 @@ enum IdentityCommand {
         /// choose any name, so people trust the fingerprint
         #[arg(long)]
         name: String,
+        /// Lock the file with a passphrase you type (asked twice). A copy of
+        /// the file is then useless without it. If you forget it, nobody can
+        /// open the identity again
+        #[arg(long)]
+        passphrase: bool,
+    },
+    /// Add, change or remove the passphrase that locks an identity file
+    Passphrase {
+        /// Your identity file (.atvid)
+        path: PathBuf,
+        /// Remove the passphrase, so the file opens without one
+        #[arg(long)]
+        remove: bool,
     },
     /// Write the public part of an identity (.atvpub). Send it to people who
     /// want to lock videos for you; it is safe to share
@@ -272,19 +286,42 @@ fn run(command: Command, cancel: &CancelToken) -> Result<(), AtvError> {
 
 fn identity(action: IdentityCommand) -> Result<(), AtvError> {
     match action {
-        IdentityCommand::New { path, name } => {
-            let public = atv_core::generate_identity(&path, &name)?;
+        IdentityCommand::New {
+            path,
+            name,
+            passphrase,
+        } => {
+            let passphrase = if passphrase {
+                Some(ask_new_passphrase()?)
+            } else {
+                None
+            };
+            let lock = match &passphrase {
+                Some(passphrase) => LockWith::Passphrase(passphrase),
+                None => LockWith::Nothing,
+            };
+            let public = atv_core::create_identity(&path, &name, lock)?;
             println!("Created identity file {}", path.display());
             println!("  name        {}", public.name());
             println!("  fingerprint {}", public.fingerprint());
-            println!(
-                "Keep the file private. Anyone who has it can open videos locked for you and sign as you."
-            );
+            if passphrase.is_some() {
+                println!(
+                    "It is locked with your passphrase. If you forget the passphrase, nobody can open it again."
+                );
+            } else {
+                println!(
+                    "Keep the file private. Anyone who has it can open videos locked for you and sign as you."
+                );
+                println!(
+                    "To lock it with a passphrase: atv identity passphrase {}",
+                    path.display()
+                );
+            }
             println!("Next: atv identity export {} me.atvpub", path.display());
             Ok(())
         }
         IdentityCommand::Export { identity, output } => {
-            let public = atv_core::read_identity(&identity)?.public()?;
+            let public = open_identity(&identity)?.public()?;
             write_public_identity(&output, &public)?;
             println!("Wrote {}", output.display());
             println!("  fingerprint {}", public.fingerprint());
@@ -294,15 +331,90 @@ fn identity(action: IdentityCommand) -> Result<(), AtvError> {
             Ok(())
         }
         IdentityCommand::Show { path } => {
-            let public = match atv_core::read_public_identity(&path) {
-                Ok(public) => public,
-                Err(_) => atv_core::read_identity(&path)?.public()?,
-            };
-            println!("Name:        {}", public.name());
-            println!("Fingerprint: {}", public.fingerprint());
+            if let Ok(public) = atv_core::read_public_identity(&path) {
+                println!("Name:        {}", public.name());
+                println!("Fingerprint: {}", public.fingerprint());
+                return Ok(());
+            }
+            // An identity file shows its name and fingerprint without its passphrase.
+            let info = atv_core::inspect_identity(&path)?;
+            println!("Name:        {}", info.name);
+            println!("Fingerprint: {}", info.fingerprint);
+            println!(
+                "Locked:      {}",
+                match info.lock {
+                    IdentityLock::Open => "no (anyone with the file can use it)",
+                    IdentityLock::Passphrase => "with a passphrase",
+                    IdentityLock::Device => "on a phone (opens only there)",
+                }
+            );
+            Ok(())
+        }
+        IdentityCommand::Passphrase { path, remove } => {
+            let info = atv_core::inspect_identity(&path)?;
+            if remove && info.lock == IdentityLock::Open {
+                println!("{} has no passphrase.", path.display());
+                return Ok(());
+            }
+            let identity = open_identity(&path)?;
+            if remove {
+                atv_core::relock_identity(&path, &identity, LockWith::Nothing)?;
+                println!("Removed the passphrase from {}.", path.display());
+                println!(
+                    "Keep the file private. Anyone who has it can open videos locked for you and sign as you."
+                );
+            } else {
+                let passphrase = ask_new_passphrase()?;
+                atv_core::relock_identity(&path, &identity, LockWith::Passphrase(&passphrase))?;
+                println!("{} is now locked with your passphrase.", path.display());
+                println!("If you forget the passphrase, nobody can open it again.");
+            }
             Ok(())
         }
     }
+}
+
+/// Read an identity file, asking for its passphrase at the terminal if it has one.
+fn open_identity(path: &Path) -> Result<Identity, AtvError> {
+    match atv_core::read_identity(path) {
+        Err(AtvError::IdentityLocked) => {
+            if !std::io::stdin().is_terminal() {
+                return Err(invalid(
+                    "this identity file is locked with a passphrase, and there is no terminal to ask for it on",
+                ));
+            }
+            let prompt = format!("Passphrase for {}: ", path.display());
+            let passphrase = SecretString::new(rpassword::prompt_password(prompt)?);
+            atv_core::unlock_identity(path, &passphrase)
+        }
+        other => other,
+    }
+}
+
+/// Ask for a new identity passphrase twice. An easy one is refused, as for a
+/// video's only password, since the file may be copied and guessed at offline.
+fn ask_new_passphrase() -> Result<SecretString, AtvError> {
+    if !std::io::stdin().is_terminal() {
+        return Err(invalid("a passphrase can only be typed at a terminal"));
+    }
+    let first = rpassword::prompt_password("New passphrase: ")?;
+    if first.is_empty() {
+        return Err(invalid("the passphrase cannot be empty"));
+    }
+    let strength = atv_core::password_strength(&first);
+    if !strength.enough {
+        drop(SecretString::new(first));
+        if let Some(warning) = strength.warning {
+            eprintln!("{warning}");
+        }
+        return Err(AtvError::WeakPassphrase);
+    }
+    let second = SecretString::new(rpassword::prompt_password("Type it again: ")?);
+    let first = SecretString::new(first);
+    if !first.same_as(&second) {
+        return Err(invalid("the two passphrases do not match"));
+    }
+    Ok(first)
 }
 
 fn invalid(message: &str) -> AtvError {
@@ -372,11 +484,7 @@ fn encode(args: EncodeArgs, tools: FfmpegTools, cancel: &CancelToken) -> Result<
         .iter()
         .map(|path| atv_core::read_public_identity(path))
         .collect::<Result<Vec<_>, _>>()?;
-    let sign_with = args
-        .sign
-        .as_deref()
-        .map(atv_core::read_identity)
-        .transpose()?;
+    let sign_with = args.sign.as_deref().map(open_identity).transpose()?;
     let protection = if args.no_encrypt || !recipients.is_empty() {
         None
     } else {
@@ -496,7 +604,7 @@ fn decode(args: DecodeArgs, tools: FfmpegTools, cancel: &CancelToken) -> Result<
     let info = atv_core::probe(&args.video, &tools)?;
     let identity = if info.needs_identity {
         let path = args.identity.as_deref().ok_or(AtvError::IdentityRequired)?;
-        Some(atv_core::read_identity(path)?)
+        Some(open_identity(path)?)
     } else {
         None
     };

@@ -10,7 +10,9 @@
 //! - [`probe`] reads a video's header; [`estimate`] predicts a video's size.
 //! - [`generate_key_file`] makes a key file for encryption.
 //! - [`generate_identity`] makes a post-quantum identity: lock videos for
-//!   people ([`PublicIdentity`]) and sign them.
+//!   people ([`PublicIdentity`]) and sign them. [`create_identity`] and
+//!   [`relock_identity`] keep it locked with a passphrase, or sealed by a
+//!   phone's secure hardware ([`DeviceKeystore`]).
 //! - [`measure_damage`] compares a copy of a video with its original (for testing sites).
 //! - [`find_ytdlp`], [`youtube_details`] and [`download_youtube`] fetch a video from YouTube.
 //! - [`latest_release`] and [`install_tool`] keep ffmpeg, yt-dlp and Deno up to date.
@@ -32,6 +34,7 @@ mod ffmpeg;
 mod format;
 mod frames;
 mod identity;
+mod identity_file;
 mod lab;
 mod ldpc;
 mod progress;
@@ -51,9 +54,11 @@ pub use decode::{decode, probe};
 pub use encode::{encode, estimate, estimate_packed, measure_packed};
 pub use error::AtvError;
 pub use ffmpeg::{FfmpegTools, find_ffmpeg};
-pub use identity::{
-    Identity, MAX_NAME_LEN, MAX_RECIPIENTS, PublicIdentity, Signer, generate_identity,
-    read_identity, read_public_identity, write_public_identity,
+pub use identity::{Identity, MAX_NAME_LEN, MAX_RECIPIENTS, PublicIdentity, Signer};
+pub use identity_file::{
+    DeviceKeystore, IdentityFileInfo, IdentityLock, LockWith, create_identity, generate_identity,
+    inspect_identity, open_identity_on_device, read_identity, read_public_identity,
+    relock_identity, unlock_identity, write_identity, write_public_identity,
 };
 pub use lab::{DamageReport, measure_damage};
 pub use tools::{

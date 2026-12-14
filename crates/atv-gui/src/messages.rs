@@ -121,6 +121,24 @@ pub fn explain(error: &AtvError) -> ErrorView {
             "Choose your identity file (.atvid) to open it.",
             String::new(),
         ),
+        AtvError::IdentityLocked => view(
+            "identity_locked",
+            "Your identity is locked",
+            "Enter its passphrase to use it.",
+            String::new(),
+        ),
+        AtvError::WrongPassphrase => view(
+            "wrong_passphrase",
+            "Wrong passphrase",
+            "That passphrase doesn’t open your identity file. Check it and try again.",
+            String::new(),
+        ),
+        AtvError::WeakPassphrase => view(
+            "weak_password",
+            "This passphrase is too easy to guess",
+            "Use a longer phrase, such as three or four unrelated words.",
+            String::new(),
+        ),
         AtvError::NotARecipient => view(
             "not_recipient",
             "This video is not locked for you",

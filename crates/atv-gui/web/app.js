@@ -59,6 +59,8 @@ const S = {
   toolNotes: {}, // key -> { text, kind: "error" | "done" } after an install
   job: null, // { encoding, name, meta, tag, view }
   dialog: null, // "cancel" | "clear"
+  pass: null, // the passphrase dialog: { mode: "unlock" | "add" | "change" | "remove", busy, error, strength, done }
+  identityPw: null, // { score, enough } for the passphrase typed when creating an identity
   drag: null, // number of items being dragged over the window
 };
 
@@ -264,6 +266,7 @@ function render() {
 
   // Dialog
   show($("dialog"), S.dialog !== null);
+  renderPassDialog();
 }
 
 function renderSetup() {
@@ -842,7 +845,28 @@ function renderSettings() {
   show($("identity-have"), Boolean(s.identity));
   $("identity-shown-name").textContent = s.identity?.name ?? "";
   $("identity-fingerprint").textContent = s.identity?.fingerprint ?? "";
-  $("identity-create").disabled = !$("identity-name").value.trim();
+  const locked = Boolean(s.identity?.locked);
+  $("identity-lock-state").textContent = locked
+    ? "Locked with a passphrase. It stays unlocked while ATV is open, until 15 minutes without use."
+    : "No passphrase: anyone who copies the file can use it.";
+  show($("identity-add-pass"), !locked);
+  show($("identity-change-pass"), locked);
+  show($("identity-remove-pass"), locked);
+  show($("identity-lock-now"), locked);
+  const idPass = $("identity-pass").value;
+  const idPass2 = $("identity-pass2").value;
+  show($("identity-pass2-field"), idPass.length > 0);
+  show($("identity-pass-match"), idPass.length > 0 && idPass === idPass2);
+  $("identity-pass2-field").classList.toggle("bad", idPass2.length > 0 && idPass !== idPass2);
+  const idPw = idPass ? S.identityPw : null;
+  show($("identity-pass-hint"), idPass.length > 0);
+  $("identity-pass-hint").textContent = !idPw
+    ? ""
+    : idPw.enough
+      ? "Strong. If you forget it, nobody can open this identity again, not even ATV."
+      : "Too easy to guess: use a longer phrase, such as four unrelated words.";
+  $("identity-create").disabled = !$("identity-name").value.trim()
+    || (idPass.length > 0 && (idPass !== idPass2 || !idPw?.enough));
   show($("identity-error"), Boolean(S.identityError));
   $("identity-error-text").textContent = S.identityError ?? "";
   $("set-out").textContent = s.output_folder_friendly;
@@ -1097,6 +1121,12 @@ async function startEncode() {
     await invoke("start_encode", { request });
   } catch (error) {
     S.job = null;
+    // Signing or locking for yourself needs your identity: unlock it, then go on.
+    if (error?.code === "identity_locked") {
+      render();
+      if (await askPassphrase("unlock")) await startEncode();
+      return;
+    }
     S.enc.result = { error };
     render();
   }
@@ -1144,6 +1174,11 @@ async function startDecode() {
     await invoke("start_decode", { request });
   } catch (error) {
     S.job = null;
+    if (error?.code === "identity_locked") {
+      render();
+      if (await askPassphrase("unlock")) await startDecode();
+      return;
+    }
     S.dec.result = { error };
     render();
   }
@@ -1277,10 +1312,16 @@ const ACTIONS = {
   "create-identity": async () => {
     const name = $("identity-name").value.trim();
     if (!name) return;
+    const passphrase = $("identity-pass").value;
+    if (passphrase && passphrase !== $("identity-pass2").value) return;
     try {
-      const made = await invoke("create_identity", { name });
-      if (made) { S.settings.identity = made; S.identityError = ""; $("identity-name").value = ""; }
-    } catch (error) { S.identityError = String(error); }
+      const made = await invoke("create_identity", { name, passphrase: passphrase || null });
+      if (made) {
+        S.settings.identity = made; S.identityError = "";
+        for (const id of ["identity-name", "identity-pass", "identity-pass2"]) $(id).value = "";
+        S.identityPw = null;
+      }
+    } catch (error) { S.identityError = errorText(error); }
     render();
   },
   "choose-identity": async () => {
@@ -1292,10 +1333,15 @@ const ACTIONS = {
   },
   "forget-identity": async () => { S.settings = await invoke("forget_identity"); S.enc.sign = false; render(); },
   "export-identity": async () => {
-    try { await invoke("export_public_identity"); S.identityError = ""; }
-    catch (error) { S.identityError = String(error); }
+    try { await withIdentity(() => invoke("export_public_identity")); S.identityError = ""; }
+    catch (error) { S.identityError = error === CANCELLED ? "" : errorText(error); }
     render();
   },
+  "identity-add-pass": () => askPassphrase("add"),
+  "identity-change-pass": () => askPassphrase("change"),
+  "identity-remove-pass": () => askPassphrase("remove"),
+  "identity-lock-now": async () => { await invoke("lock_identity_now"); S.identityError = ""; render(); },
+  "pass-cancel": () => closePassDialog(false),
   "dec-choose-identity": async () => {
     try {
       const chosen = await invoke("choose_identity");
@@ -1432,6 +1478,128 @@ function closeDialog() {
   focusBeforeDialog?.focus?.();
 }
 
+// ------------------------------------------------------- identity passphrase
+
+const CANCELLED = Symbol("cancelled");
+
+/** Run `work`; if it needs the locked identity, ask for the passphrase and run it once more. */
+async function withIdentity(work) {
+  try { return await work(); }
+  catch (error) {
+    if (error?.code !== "identity_locked") throw error;
+    if (!(await askPassphrase("unlock"))) throw CANCELLED;
+    return await work();
+  }
+}
+
+const PASS_TEXT = {
+  unlock: () => [
+    "Unlock your identity",
+    `Enter the passphrase of ${S.settings.identity?.name ?? "your identity"}. It stays unlocked while ATV is open, until 15 minutes without use.`,
+    "Unlock",
+  ],
+  add: () => [
+    "Lock your identity with a passphrase",
+    "Then a copy of the file is useless without it. If you forget it, nobody can open this identity again, not even ATV.",
+    "Lock with Passphrase",
+  ],
+  change: () => ["Change the passphrase", "Enter the current passphrase, then the new one. If you forget the new one, nobody can open this identity again.", "Change Passphrase"],
+  remove: () => ["Remove the passphrase?", "Without it, anyone who copies the file can open videos locked for you and sign as you.", "Remove Passphrase"],
+};
+
+let focusBeforePass = null;
+/** Open the passphrase dialog. Resolves true once it has done its job, false if cancelled. */
+function askPassphrase(mode) {
+  if (!S.settings.identity) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    S.pass = { mode, busy: false, error: "", strength: null, done: resolve };
+    for (const id of ["pass-current", "pass-new", "pass-new2"]) $(id).value = "";
+    focusBeforePass = document.activeElement;
+    render();
+    $(mode === "add" ? "pass-new" : "pass-current").focus();
+  });
+}
+
+function closePassDialog(ok) {
+  const done = S.pass?.done;
+  for (const id of ["pass-current", "pass-new", "pass-new2"]) $(id).value = "";
+  S.pass = null;
+  render();
+  focusBeforePass?.focus?.();
+  done?.(ok);
+}
+
+function renderPassDialog() {
+  const p = S.pass;
+  show($("pass-dialog"), Boolean(p));
+  if (!p) return;
+  const [title, body, go] = PASS_TEXT[p.mode]();
+  $("pass-title").textContent = title;
+  $("pass-body").textContent = body;
+  $("pass-go").textContent = p.busy ? "Working…" : go;
+  $("pass-go").classList.toggle("danger", p.mode === "remove");
+  $("pass-go").classList.toggle("primary", p.mode !== "remove");
+  const wantsNew = p.mode === "add" || p.mode === "change";
+  show($("pass-current-field"), p.mode !== "add");
+  $("pass-current").placeholder = p.mode === "change" ? "Current passphrase" : "Passphrase";
+  show($("pass-new-field"), wantsNew);
+  show($("pass-new2-field"), wantsNew);
+  const fresh = $("pass-new").value;
+  const again = $("pass-new2").value;
+  show($("pass-match"), fresh.length > 0 && fresh === again);
+  $("pass-new2-field").classList.toggle("bad", again.length > 0 && fresh !== again);
+  const strength = fresh ? p.strength : null;
+  show($("pass-strength"), wantsNew && Boolean(strength));
+  $("pass-strength").textContent = !strength ? "" : strength.enough ? "Strong." : "Too easy to guess: use a longer phrase, such as four unrelated words.";
+  show($("pass-error"), Boolean(p.error));
+  $("pass-error-text").textContent = p.error;
+  $("pass-current-field").classList.toggle("bad", Boolean(p.error) && p.mode !== "add");
+  const ready = (p.mode === "add" || $("pass-current").value.length > 0)
+    && (!wantsNew || (fresh.length > 0 && fresh === again && Boolean(strength?.enough)));
+  $("pass-go").disabled = p.busy || !ready;
+  $("pass-cancel").disabled = p.busy;
+}
+
+async function passStrength() {
+  const fresh = $("pass-new").value;
+  if (!S.pass) return;
+  if (!fresh) { S.pass.strength = null; render(); return; }
+  try {
+    const result = await invoke("password_strength", { password: fresh });
+    if (S.pass && $("pass-new").value === fresh) { S.pass.strength = result; render(); }
+  } catch (error) { fail(error); }
+}
+
+async function identityStrength() {
+  const passphrase = $("identity-pass").value;
+  if (!passphrase) { S.identityPw = null; render(); return; }
+  try {
+    const result = await invoke("password_strength", { password: passphrase });
+    if ($("identity-pass").value === passphrase) { S.identityPw = result; render(); }
+  } catch (error) { fail(error); }
+}
+
+async function submitPassphrase() {
+  const p = S.pass;
+  if (!p || p.busy || $("pass-go").disabled) return;
+  const current = $("pass-current").value;
+  const fresh = $("pass-new").value;
+  p.busy = true; p.error = ""; render();
+  try {
+    if (p.mode === "unlock") {
+      await invoke("unlock_identity", { passphrase: current });
+    } else {
+      S.settings = await invoke("set_identity_passphrase", {
+        current: p.mode === "add" ? null : current,
+        new: p.mode === "remove" ? null : fresh,
+      });
+    }
+    closePassDialog(true);
+  } catch (error) {
+    if (S.pass) { S.pass.busy = false; S.pass.error = errorText(error); $("pass-current").select(); render(); }
+  }
+}
+
 // -------------------------------------------------------------------- wiring
 
 function wire() {
@@ -1454,6 +1622,10 @@ function wire() {
 
   // Arrow keys move through a segmented control, like a radio group.
   document.addEventListener("keydown", async (event) => {
+    if (S.pass) {
+      if (event.key === "Escape" && !S.pass.busy) { event.preventDefault(); closePassDialog(false); }
+      return;
+    }
     if (S.dialog) {
       if (event.key === "Escape") { event.preventDefault(); closeDialog(); }
       if (event.key === "Tab") {
@@ -1478,6 +1650,12 @@ function wire() {
   $("password").addEventListener("input", () => { render(); checkStrength(); });
   $("confirm").addEventListener("input", () => render());
   $("identity-name").addEventListener("input", () => render());
+  $("identity-pass").addEventListener("input", () => { render(); identityStrength(); });
+  $("identity-pass2").addEventListener("input", () => render());
+  $("pass-current").addEventListener("input", () => { if (S.pass) { S.pass.error = ""; render(); } });
+  $("pass-new").addEventListener("input", () => { render(); passStrength(); });
+  $("pass-new2").addEventListener("input", () => render());
+  $("pass-form").addEventListener("submit", (event) => { event.preventDefault(); submitPassphrase(); });
   $("password").addEventListener("keydown", (event) => { if (event.key === "Enter") $("confirm").focus(); });
   $("confirm").addEventListener("keydown", (event) => { if (event.key === "Enter") startEncode(); });
   $("dec-password").addEventListener("input", () => { S.dec.unlockError = ""; render(); });

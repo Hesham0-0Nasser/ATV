@@ -1,0 +1,8 @@
+ATV-ID-2
+name: Test Vector
+fingerprint: ATV-0D10-7E65-1464-B81D-04E2
+lock: passphrase
+argon2id: 65536 3 4
+salt: 000102030405060708090a0b0c0d0e0f
+nonce: a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7
+secret: 919347e52ec52391b18873c3aadc9a32b9357363b1adb573ec67f42dd4c5ed8216a86e826eb9925a722e2d248b8457e0

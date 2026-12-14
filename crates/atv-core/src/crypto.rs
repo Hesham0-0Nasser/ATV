@@ -91,7 +91,14 @@ impl SecretString {
         self.0.is_empty()
     }
 
-    fn expose(&self) -> &str {
+    /// Whether two secrets are the same, for "type it again" checks. Compares
+    /// every byte, so how long it takes says nothing about where they differ.
+    pub fn same_as(&self, other: &SecretString) -> bool {
+        let (a, b) = (self.0.as_bytes(), other.0.as_bytes());
+        a.len() == b.len() && a.iter().zip(b).fold(0u8, |diff, (x, y)| diff | (x ^ y)) == 0
+    }
+
+    pub(crate) fn expose(&self) -> &str {
         &self.0
     }
 }
@@ -229,26 +236,64 @@ pub(crate) fn random_bytes<const N: usize>() -> Result<[u8; N], AtvError> {
 /// Argon2id over the password, normalised to Unicode NFC so the same password
 /// typed on different systems gives the same key.
 fn password_key(password: &SecretString, header: &Header) -> Result<Key, AtvError> {
-    let unusable =
-        || AtvError::invalid("this video's password settings are not ones this app can use");
-    if header.argon_memory_kib > MAX_ARGON_MEMORY_KIB
-        || header.argon_iterations > MAX_ARGON_ITERATIONS
-        || header.argon_parallelism > MAX_ARGON_PARALLELISM
-    {
-        return Err(unusable());
+    argon2id(
+        password,
+        &header.salt,
+        ArgonSettings {
+            memory_kib: header.argon_memory_kib,
+            iterations: header.argon_iterations,
+            parallelism: header.argon_parallelism,
+        },
+    )
+    .map_err(|_| AtvError::invalid("this video's password settings are not ones this app can use"))
+}
+
+/// Argon2id settings: memory in KiB, passes, lanes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ArgonSettings {
+    pub memory_kib: u32,
+    pub iterations: u32,
+    pub parallelism: u32,
+}
+
+impl ArgonSettings {
+    /// The settings for anything new: 64 MiB, 3 passes, 4 lanes.
+    pub(crate) const DEFAULT: ArgonSettings = ArgonSettings {
+        memory_kib: ARGON_MEMORY_KIB,
+        iterations: ARGON_ITERATIONS,
+        parallelism: ARGON_PARALLELISM,
+    };
+
+    /// Within the limits ATV accepts from a file it did not write itself.
+    pub(crate) fn usable(&self) -> bool {
+        self.memory_kib <= MAX_ARGON_MEMORY_KIB
+            && self.iterations <= MAX_ARGON_ITERATIONS
+            && self.parallelism <= MAX_ARGON_PARALLELISM
+    }
+}
+
+/// Argon2id over the NFC-normalised password. `Err(())` when the settings are
+/// outside ATV's limits or Argon2 refuses them; the caller words the error.
+pub(crate) fn argon2id(
+    password: &SecretString,
+    salt: &[u8],
+    settings: ArgonSettings,
+) -> Result<Key, ()> {
+    if !settings.usable() {
+        return Err(());
     }
     let params = Params::new(
-        header.argon_memory_kib,
-        header.argon_iterations,
-        header.argon_parallelism,
+        settings.memory_kib,
+        settings.iterations,
+        settings.parallelism,
         Some(KEY_LEN),
     )
-    .map_err(|_| unusable())?;
+    .map_err(|_| ())?;
     let normalised: Zeroizing<String> = Zeroizing::new(password.expose().nfc().collect());
     let mut key: Key = Zeroizing::new([0u8; KEY_LEN]);
     Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
-        .hash_password_into(normalised.as_bytes(), &header.salt, key.as_mut_slice())
-        .map_err(|_| unusable())?;
+        .hash_password_into(normalised.as_bytes(), salt, key.as_mut_slice())
+        .map_err(|_| ())?;
     Ok(key)
 }
 

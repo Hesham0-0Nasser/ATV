@@ -1376,9 +1376,8 @@ mod tests {
     use std::io::Write as _;
 
     use crate::crypto::SealWriter;
-    use crate::identity::{
-        self as ids, Identity, PublicIdentity, generate_identity, read_identity,
-    };
+    use crate::identity::{self as ids, Identity, PublicIdentity};
+    use crate::identity_file::{generate_identity, read_identity};
 
     fn new_identity(dir: &Path, name: &str) -> (Identity, PublicIdentity) {
         let path = dir.join(format!("{name}.atvid"));
