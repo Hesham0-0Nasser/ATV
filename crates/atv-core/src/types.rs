@@ -155,6 +155,10 @@ pub struct EncodeOptions {
     pub frame_rate: Option<u32>,
     /// Codec for Robust videos; ignored for Lossless.
     pub video_codec: VideoCodec,
+    /// Make a video that ATV versions from before format 5 can read: no
+    /// file list, so it can only be restored whole. Off by default, so new
+    /// videos use format 5.
+    pub older_format: bool,
     /// Resolved ffmpeg and ffprobe, from [`crate::find_ffmpeg`].
     pub tools: FfmpegTools,
 }
@@ -170,6 +174,10 @@ pub struct DecodeOptions {
     pub protection: Option<Protection>,
     /// Your identity, for a video that was locked for people.
     pub identity: Option<Identity>,
+    /// Restore only the entries these patterns match (format 5): an exact
+    /// path, a folder (everything under it), or a pattern with `*` and `?`
+    /// matched against the name or the whole path. Empty restores everything.
+    pub only: Vec<String>,
     /// Resolved ffmpeg and ffprobe, from [`crate::find_ffmpeg`].
     pub tools: FfmpegTools,
 }

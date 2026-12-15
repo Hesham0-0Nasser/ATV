@@ -7,13 +7,18 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use crate::archive::{self, Staging};
-use crate::crypto::{self, Key, OpenReader, Protection};
+use sha2::{Digest, Sha256};
+
+use crate::crypto::{self, Key, OpenReader, Protection, Sealing};
 use crate::error::AtvError;
 use crate::ffmpeg::{self, Decoder, FfmpegTools, StreamInfo};
 use crate::format::header::{HEADER_LEN, Header};
+use crate::format::index::{self, Index, Trailer};
+use crate::format::seekable::{self, Piece, PieceReader};
+use crate::format::slots;
 use crate::format::{Layout, grid};
 use crate::frames::{self, FrameReader, FrameSource, HEADER_FRAMES};
-use crate::identity::{self, Identity, SIGNATURE_LEN, STANZA_LEN, Signer};
+use crate::identity::{self, Identity, SIGNATURE_LEN, STANZA_LEN, Signed, Signer};
 use crate::progress::Ctx;
 use crate::stream::{HASH_LEN, HashingReader, TrailerReader};
 use crate::types::{
@@ -194,6 +199,20 @@ pub(crate) fn read_video<S: FrameSource, T>(
     consume: impl FnOnce(&mut dyn Read) -> Result<T, AtvError>,
 ) -> Result<Finished<T>, AtvError> {
     let (mut frames, header, raw) = FrameReader::open(source, resolution, ctx)?;
+    if header.indexed() {
+        let slot_block = read_slot_block(&mut frames, &header, ctx)?;
+        let key = unlock(&header, &raw, &slot_block)?;
+        return read_body_v5(
+            &mut frames,
+            &header,
+            &raw,
+            &slot_block,
+            key,
+            ctx,
+            check_stage,
+            consume,
+        );
+    }
     // Recipient stanzas come right after the header frames, before the sealed body.
     let mut stanzas = vec![0u8; usize::from(header.recipients) * STANZA_LEN];
     frames.read_exact(&mut stanzas).map_err(|error| {
@@ -255,6 +274,211 @@ pub(crate) fn read_video<S: FrameSource, T>(
     })
 }
 
+/// Read `buffer.len()` bytes of the stream; the stream ending first means the
+/// video was cut short.
+fn read_lead(reader: &mut impl Read, buffer: &mut [u8], ctx: &Ctx) -> Result<(), AtvError> {
+    reader.read_exact(buffer).map_err(|error| {
+        if error.kind() == io::ErrorKind::UnexpectedEof {
+            ctx.resolve(AtvError::Truncated)
+        } else {
+            ctx.resolve(error.into())
+        }
+    })
+}
+
+/// Format 5: read the slot block that follows the header frames. Each slot
+/// header gives its body's length, so it is read in steps; [`slots::parse`]
+/// checks it all afterwards.
+pub(crate) fn read_slot_block(
+    reader: &mut impl Read,
+    header: &Header,
+    ctx: &Ctx,
+) -> Result<Vec<u8>, AtvError> {
+    if header.slots == 0 {
+        return Ok(Vec::new());
+    }
+    let mut block = vec![0u8; slots::BLOCK_HEADER_LEN];
+    read_lead(reader, &mut block, ctx)?;
+    for _ in 0..header.slots {
+        let start = block.len();
+        block.resize(start + slots::SLOT_HEADER_LEN, 0);
+        read_lead(reader, &mut block[start..], ctx)?;
+        let len = usize::from(u16::from_le_bytes([block[start + 2], block[start + 3]]));
+        let start = block.len();
+        block.resize(start + len, 0);
+        read_lead(reader, &mut block[start..], ctx)?;
+    }
+    Ok(block)
+}
+
+/// Format 5: open the slot that fits what was given and return the stream
+/// key, after checking the file key against the header's commitment
+/// (`Corrupt` when it doesn't match: the video was built to show different
+/// people different content). `None` for a video that is not encrypted.
+pub(crate) fn unlock_v5(
+    header: &Header,
+    raw: &[u8; HEADER_LEN],
+    slot_block: &[u8],
+    protection: Option<&Protection>,
+    identity: Option<&Identity>,
+) -> Result<Option<Key>, AtvError> {
+    let parsed = slots::parse(header, slot_block)?;
+    if !header.encrypted {
+        return Ok(None);
+    }
+    let file_key = if header.recipients > 0 {
+        let identity = identity.ok_or(AtvError::IdentityRequired)?;
+        identity::open_with(identity, &slots::person_stanzas(&parsed), raw)?
+    } else {
+        let slot = parsed.first().ok_or(AtvError::NotAtvVideo)?;
+        crypto::open_password_slot(protection, &slot.body, header, raw)?
+    };
+    crypto::check_commitment(&file_key, header)?;
+    crypto::v5_stream_key(&file_key, header).map(Some)
+}
+
+/// The most a format 5 body may hold after Z: the packed file list (at most
+/// its unpacked limit, plus room for zstd's framing), a signature, the trailer.
+const MAX_TAIL: u64 = index::MAX_INDEX_LEN as u64 + 1024 * 1024 + SIGNATURE_LEN as u64;
+
+/// The body's sealing for a format 5 video: its stream key, bound to the
+/// header and the slot block.
+pub(crate) fn sealing_v5(
+    key: &Key,
+    header: &Header,
+    raw: &[u8; HEADER_LEN],
+    slot_block: &[u8],
+) -> Result<Sealing, AtvError> {
+    Ok(Sealing::with_associated(
+        key,
+        header,
+        crypto::associated_data(header, raw, Some(slot_block)),
+    )?)
+}
+
+/// What the end of a format 5 body vouches for, once checked.
+pub(crate) struct CheckedTail {
+    pub index: Index,
+    pub pieces: Vec<Piece>,
+    pub signer: Option<Signer>,
+}
+
+/// Check the end of a format 5 body: `tail` is everything after Z, whose
+/// length was `z_len`, and `table` is Z's seek table. The trailer must fit,
+/// the file list must match its hash and pass the strict checks, the seek
+/// table must match the list, and a signed video's signature must cover the
+/// header, the slots and the list. Nothing here trusts the list before its
+/// hash and signature are checked.
+pub(crate) fn check_tail(
+    header: &Header,
+    raw: &[u8; HEADER_LEN],
+    slot_block: &[u8],
+    z_len: u64,
+    table: &[u8],
+    tail: &[u8],
+) -> Result<CheckedTail, AtvError> {
+    let signature_len = if header.signed { SIGNATURE_LEN } else { 0 };
+    let trailer_at = tail
+        .len()
+        .checked_sub(index::TRAILER_LEN)
+        .ok_or(AtvError::Corrupt)?;
+    let trailer = Trailer::from_bytes(
+        &tail[trailer_at..],
+        z_len + tail.len() as u64,
+        signature_len,
+    )?;
+    if trailer.z_len != z_len {
+        return Err(AtvError::Corrupt);
+    }
+    let (packed, rest) = tail.split_at(trailer.index_len as usize);
+    let signature = &rest[..signature_len];
+    let record = index::unpack(packed)?;
+    let index_sha256 = index::record_hash(&record);
+    if index_sha256 != trailer.index_sha256 {
+        return Err(AtvError::Corrupt);
+    }
+    // A signature is checked before the list is believed.
+    let signer = if header.signed {
+        let slots_sha256: [u8; 32] = Sha256::digest(slot_block).into();
+        Some(identity::verify_over(
+            signature,
+            raw,
+            Signed::Indexed {
+                slots: &slots_sha256,
+                index: &index_sha256,
+            },
+        )?)
+    } else {
+        None
+    };
+    let index = Index::from_bytes(&record)?;
+    if seekable::table_hash(table) != index.table_sha256 {
+        return Err(AtvError::Corrupt);
+    }
+    let pieces = seekable::parse_seek_table(table, index.piece_size, index.tar_len)?;
+    Ok(CheckedTail {
+        index,
+        pieces,
+        signer,
+    })
+}
+
+/// Format 5, front to back: the sealed body is Z (the tar as pieces, then
+/// the seek table), then the file list, the signature and the trailer.
+#[allow(clippy::too_many_arguments)]
+fn read_body_v5<S: FrameSource, T>(
+    frames: &mut FrameReader<'_, '_, S>,
+    header: &Header,
+    raw: &[u8; HEADER_LEN],
+    slot_block: &[u8],
+    key: Option<Key>,
+    ctx: &Ctx,
+    check_stage: Option<Stage>,
+    consume: impl FnOnce(&mut dyn Read) -> Result<T, AtvError>,
+) -> Result<Finished<T>, AtvError> {
+    let mut body: Box<dyn Read + '_> = match (&key, header.encrypted) {
+        (Some(key), true) => Box::new(OpenReader::with_sealing(
+            frames,
+            sealing_v5(key, header, raw, slot_block)?,
+            ctx,
+        )?),
+        (None, false) => Box::new(frames),
+        _ => {
+            return Err(AtvError::KeyRequired {
+                password: header.password_used,
+                key_file: header.key_file_used,
+            });
+        }
+    };
+    let fail = |error: AtvError| ctx.fail(error);
+    let pieces = PieceReader::new(&mut body, &fail)?;
+    let mut hashing = HashingReader::new(pieces);
+    let value = consume(&mut hashing)?;
+    io::copy(&mut hashing, &mut io::sink())?;
+    let (actual, pieces) = hashing.finish_with();
+    let (seen, table, z_len, body) = pieces.finish()?;
+    let mut tail = Vec::new();
+    body.take(MAX_TAIL + 1).read_to_end(&mut tail)?;
+    if tail.len() as u64 > MAX_TAIL {
+        return Err(AtvError::Corrupt);
+    }
+    if let Some(stage) = check_stage {
+        ctx.set_stage(stage);
+    }
+    let checked = check_tail(header, raw, slot_block, z_len, &table, &tail)?;
+    if checked.pieces != seen {
+        return Err(AtvError::Corrupt);
+    }
+    if actual != checked.index.tar_sha256 {
+        return Err(AtvError::IntegrityFailed);
+    }
+    Ok(Finished {
+        value,
+        sha256: actual,
+        signer: checked.signer,
+    })
+}
+
 /// Read a whole video from `source` and restore its files into `output_dir`.
 pub(crate) fn restore<S: FrameSource>(
     source: &mut S,
@@ -264,13 +488,17 @@ pub(crate) fn restore<S: FrameSource>(
     identity: Option<&Identity>,
     ctx: &Ctx,
 ) -> Result<DecodeReport, AtvError> {
+    let indexed = std::cell::Cell::new(false);
     let done = read_video(
         source,
         resolution,
         ctx,
         Some(Stage::CheckingIntegrity),
         |header, raw, stanzas| {
-            if header.recipients > 0 {
+            if header.indexed() {
+                indexed.set(true);
+                unlock_v5(header, raw, stanzas, protection, identity)
+            } else if header.recipients > 0 {
                 let identity = identity.ok_or(AtvError::IdentityRequired)?;
                 let file_key = identity::open_with(identity, stanzas, raw)?;
                 crypto::key_from_file_key(&file_key, header).map(Some)
@@ -282,7 +510,8 @@ pub(crate) fn restore<S: FrameSource>(
         },
         |tar| {
             let staging = Staging::create(output_dir)?;
-            let extracted = archive::extract(tar, staging.path(), ctx)?;
+            // Format 5 stores a duplicate once; it comes back as a copy.
+            let extracted = archive::extract_with(tar, staging.path(), indexed.get(), ctx)?;
             Ok((staging, extracted))
         },
     )?;
@@ -1676,5 +1905,212 @@ mod tests {
         let out = dir.path().join("out");
         let result = decode_as(frames, &out, None, Some(&bob));
         assert!(matches!(result, Err(AtvError::Truncated)), "{result:?}");
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod v5_tests {
+    use std::fs;
+
+    use super::*;
+    use crate::encode::{LockedV5, lock_video_v5, write_video_v5};
+    use crate::frames::tests::{MemorySink, MemorySource};
+    use crate::identity::PublicIdentity;
+    use crate::identity_file::{generate_identity, read_identity};
+    use crate::testutil::noise;
+    use crate::types::{Cell, Mode};
+
+    pub(crate) const RES: Resolution = Resolution::P1080;
+
+    pub(crate) fn with_ctx<T>(body: impl FnOnce(&Ctx) -> T) -> T {
+        let mut ignore = |_event: crate::types::Event| {};
+        let cancel = CancelToken::new();
+        let ctx = Ctx::new(&mut ignore, &cancel, Stage::Preparing);
+        body(&ctx)
+    }
+
+    /// A format 5 video held in memory.
+    pub(crate) struct EncodedV5 {
+        pub frames: Vec<Vec<u8>>,
+        pub locked: LockedV5,
+        pub sha256: [u8; 32],
+    }
+
+    pub(crate) struct Lock<'a> {
+        pub protection: Option<&'a Protection>,
+        pub recipients: &'a [PublicIdentity],
+        pub signer: Option<&'a Identity>,
+    }
+
+    pub(crate) const OPEN: Lock<'static> = Lock {
+        protection: None,
+        recipients: &[],
+        signer: None,
+    };
+
+    pub(crate) fn encode_v5(inputs: &[PathBuf], mode: Mode, compress: bool, lock: &Lock) -> EncodedV5 {
+        with_ctx(|ctx| {
+            let mut plan = archive::plan(inputs, ctx).unwrap();
+            archive::order_for_index(&mut plan);
+            let hashes = archive::hash_files(&plan, ctx).unwrap();
+            let mut header = Header::v5(mode);
+            header.compressed = compress;
+            let locked = lock_video_v5(
+                lock.protection,
+                lock.recipients,
+                lock.signer.is_some(),
+                &mut header,
+            )
+            .unwrap();
+            let mut sink = MemorySink::default();
+            let (sha256, _) = write_video_v5(
+                &plan,
+                Some(&hashes),
+                &header,
+                &locked,
+                lock.signer,
+                RES,
+                compress.then_some(crate::encode::ZSTD_LEVEL),
+                ctx,
+                &mut sink,
+            )
+            .unwrap();
+            EncodedV5 {
+                frames: sink.frames,
+                locked,
+                sha256,
+            }
+        })
+    }
+
+    pub(crate) fn restore_v5(
+        frames: Vec<Vec<u8>>,
+        out: &Path,
+        protection: Option<&Protection>,
+        identity: Option<&Identity>,
+    ) -> Result<DecodeReport, AtvError> {
+        with_ctx(|ctx| {
+            let mut source = MemorySource::new(frames);
+            restore(&mut source, RES, out, protection, identity, ctx)
+                .map_err(|error| ctx.resolve(error))
+        })
+    }
+
+    /// A folder with a repeated file, an empty file and a nested folder.
+    pub(crate) fn sample(dir: &Path) -> Vec<PathBuf> {
+        let folder = dir.join("album");
+        fs::create_dir_all(folder.join("raw/deeper")).unwrap();
+        fs::write(folder.join("one.bin"), noise(300_000, 1)).unwrap();
+        fs::write(folder.join("raw/copy of one.bin"), noise(300_000, 1)).unwrap();
+        fs::write(folder.join("raw/two.txt"), b"two").unwrap();
+        fs::write(folder.join("raw/deeper/empty.txt"), b"").unwrap();
+        fs::write(folder.join("raw/deeper/also empty.txt"), b"").unwrap();
+        fs::write(folder.join("big.bin"), noise(9_000_000, 5)).unwrap();
+        let single = dir.join("notes.txt");
+        fs::write(&single, b"remember the milk").unwrap();
+        vec![folder, single]
+    }
+
+    pub(crate) fn assert_sample(out: &Path) {
+        assert_eq!(fs::read(out.join("album/one.bin")).unwrap(), noise(300_000, 1));
+        assert_eq!(
+            fs::read(out.join("album/raw/copy of one.bin")).unwrap(),
+            noise(300_000, 1)
+        );
+        assert_eq!(fs::read(out.join("album/raw/two.txt")).unwrap(), b"two");
+        assert_eq!(fs::read(out.join("album/raw/deeper/empty.txt")).unwrap(), b"");
+        assert_eq!(fs::read(out.join("album/big.bin")).unwrap(), noise(9_000_000, 5));
+        assert_eq!(fs::read(out.join("notes.txt")).unwrap(), b"remember the milk");
+    }
+
+    pub(crate) fn person(dir: &Path, name: &str) -> (Identity, PublicIdentity) {
+        let path = dir.join(format!("{name}.atvid"));
+        let public = generate_identity(&path, name).unwrap();
+        (read_identity(&path).unwrap(), public)
+    }
+
+    pub(crate) fn password() -> Protection {
+        Protection {
+            password: Some("ATV test passphrase: format five".into()),
+            key_file: None,
+        }
+    }
+
+    #[test]
+    fn a_plain_v5_video_round_trips_with_duplicates_copied() {
+        let dir = tempfile::tempdir().unwrap();
+        let inputs = sample(dir.path());
+        for compress in [true, false] {
+            let encoded = encode_v5(&inputs, Mode::Lossless, compress, &OPEN);
+            let out = dir.path().join(format!("out-{compress}"));
+            let report = restore_v5(encoded.frames, &out, None, None).unwrap();
+            assert_sample(&out);
+            assert_eq!(report.sha256, encoded.sha256);
+            assert_eq!(report.files.len(), 7);
+        }
+    }
+
+    #[test]
+    fn a_password_v5_video_needs_its_password() {
+        let dir = tempfile::tempdir().unwrap();
+        let inputs = sample(dir.path());
+        let protection = password();
+        let encoded = encode_v5(
+            &inputs,
+            Mode::Lossless,
+            true,
+            &Lock {
+                protection: Some(&protection),
+                ..OPEN
+            },
+        );
+        assert!(matches!(
+            restore_v5(encoded.frames.clone(), &dir.path().join("a"), None, None),
+            Err(AtvError::KeyRequired { password: true, .. })
+        ));
+        let wrong = Protection {
+            password: Some("ATV test passphrase: something else".into()),
+            key_file: None,
+        };
+        assert!(matches!(
+            restore_v5(encoded.frames.clone(), &dir.path().join("b"), Some(&wrong), None),
+            Err(AtvError::WrongKey)
+        ));
+        let out = dir.path().join("c");
+        restore_v5(encoded.frames, &out, Some(&protection), None).unwrap();
+        assert_sample(&out);
+    }
+
+    #[test]
+    fn a_signed_v5_video_for_people_round_trips_in_robust_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let inputs = vec![dir.path().join("note.txt")];
+        fs::write(&inputs[0], noise(50_000, 3)).unwrap();
+        let (alice, _) = person(dir.path(), "Alice");
+        let (bob, bob_public) = person(dir.path(), "Bob");
+        let (carol, carol_public) = person(dir.path(), "Carol");
+        let encoded = encode_v5(
+            &inputs,
+            Mode::Robust {
+                cell: Cell::C4,
+                parity: 32,
+            },
+            true,
+            &Lock {
+                protection: None,
+                recipients: &[bob_public, carol_public],
+                signer: Some(&alice),
+            },
+        );
+        for (who, identity) in [("bob", &bob), ("carol", &carol)] {
+            let out = dir.path().join(who);
+            let report = restore_v5(encoded.frames.clone(), &out, None, Some(identity)).unwrap();
+            assert_eq!(report.signer.unwrap().name, "Alice");
+            assert_eq!(fs::read(out.join("note.txt")).unwrap(), noise(50_000, 3));
+        }
+        assert!(matches!(
+            restore_v5(encoded.frames, &dir.path().join("x"), None, Some(&alice)),
+            Err(AtvError::NotARecipient)
+        ));
     }
 }
