@@ -29,6 +29,19 @@ pub(crate) const VERSION_3: u8 = 3;
 /// block after the hash). Written only when one of those is used, so older
 /// ATV builds say "made by a newer version" instead of failing oddly (spec 6.5).
 pub(crate) const VERSION_4: u8 = 4;
+/// Format version 5 (spec 6.6): the same pixels as versions 1 and 3, with a
+/// typed slot block (people, or a password and/or key file, each wrapping one
+/// random file key), a key commitment in the header, the body compressed in
+/// independent pieces followed by a file list (the index), the signature and
+/// a fixed trailer, so one file can be restored without reading the rest.
+pub(crate) const VERSION_5: u8 = 5;
+/// The highest format version this build reads.
+pub(crate) const LATEST_VERSION: u8 = VERSION_5;
+
+/// Byte offsets of the key commitment inside the record (version 5).
+const COMMITMENT: std::ops::Range<usize> = 59..91;
+/// The most slots a version 5 video can carry (and people a video can be locked for).
+pub(crate) const MAX_SLOTS: u8 = 64;
 
 const MAGIC: [u8; 4] = *b"ATV1";
 
@@ -38,11 +51,21 @@ const FLAG_PASSWORD: u8 = 1 << 2;
 const FLAG_KEY_FILE: u8 = 1 << 3;
 const FLAG_RECIPIENTS: u8 = 1 << 4;
 const FLAG_SIGNED: u8 = 1 << 5;
+/// Version 5: the body ends with a file list. Always set in version 5.
+const FLAG_INDEXED: u8 = 1 << 6;
+/// Version 5: every flag bit this build knows.
+const FLAGS_V5: u8 = FLAG_COMPRESSED
+    | FLAG_ENCRYPTED
+    | FLAG_PASSWORD
+    | FLAG_KEY_FILE
+    | FLAG_RECIPIENTS
+    | FLAG_SIGNED
+    | FLAG_INDEXED;
 
 /// Everything the header record says.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Header {
-    /// 1 to 4; see [`VERSION_1`] to [`VERSION_4`].
+    /// 1 to 5; see [`VERSION_1`] to [`VERSION_5`].
     pub version: u8,
     pub mode: Mode,
     pub compressed: bool,
@@ -61,6 +84,11 @@ pub(crate) struct Header {
     pub salt: [u8; 16],
     /// Random stream nonce prefix. Zero when not encrypted.
     pub nonce_prefix: [u8; 19],
+    /// Version 5: the number of slots in the slot block (people, or the one
+    /// password slot). Always 0 before version 5, which counts `recipients`.
+    pub slots: u8,
+    /// Version 5: commitment to the file key (spec 6.6). Zero when not encrypted.
+    pub commitment: [u8; 32],
 }
 
 impl Header {
@@ -83,7 +111,22 @@ impl Header {
             argon_parallelism: 0,
             salt: [0; 16],
             nonce_prefix: [0; 19],
+            slots: 0,
+            commitment: [0; 32],
         }
+    }
+
+    /// A version 5 header for a video with no compression and no encryption.
+    pub(crate) fn v5(mode: Mode) -> Self {
+        Header {
+            version: VERSION_5,
+            ..Header::plain(mode)
+        }
+    }
+
+    /// Whether this is a version 5 video, with a slot block and a file list.
+    pub(crate) fn indexed(&self) -> bool {
+        self.version >= VERSION_5
     }
 
     /// The record as it is stored, CRC included.
@@ -110,22 +153,33 @@ impl Header {
         if self.key_file_used {
             flags |= FLAG_KEY_FILE;
         }
-        if self.recipients > 0 {
+        let count = if self.indexed() {
+            self.slots
+        } else {
+            self.recipients
+        };
+        if count > 0 {
             flags |= FLAG_RECIPIENTS;
         }
         if self.signed {
             flags |= FLAG_SIGNED;
         }
+        if self.indexed() {
+            flags |= FLAG_INDEXED;
+        }
         raw[7] = flags;
         raw[8] = parity;
-        raw[9] = self.recipients;
-        // 10..12 reserved
+        raw[9] = count;
+        // 10 is the unlock rule (version 5: 0, any one slot opens the video); 11 reserved
         raw[12..16].copy_from_slice(&self.argon_memory_kib.to_le_bytes());
         raw[16..20].copy_from_slice(&self.argon_iterations.to_le_bytes());
         raw[20..24].copy_from_slice(&self.argon_parallelism.to_le_bytes());
         raw[24..40].copy_from_slice(&self.salt);
         raw[40..59].copy_from_slice(&self.nonce_prefix);
-        // 59..124 reserved
+        if self.indexed() {
+            raw[COMMITMENT].copy_from_slice(&self.commitment);
+        }
+        // 91..124 reserved
         let crc = crc32fast::hash(&raw[..HEADER_BODY_LEN]);
         raw[HEADER_BODY_LEN..].copy_from_slice(&crc.to_le_bytes());
         raw
@@ -138,7 +192,7 @@ impl Header {
             return Err(AtvError::NotAtvVideo);
         }
         let version = raw[4];
-        if !(VERSION_1..=VERSION_4).contains(&version) {
+        if !(VERSION_1..=LATEST_VERSION).contains(&version) {
             return Err(AtvError::UnsupportedVersion { version });
         }
         let parity = raw[8];
@@ -152,10 +206,13 @@ impl Header {
                 cell: Cell::C8,
                 parity,
             },
+            // Mode 2 is kept for the camera's Screen mode (spec 6.6, "Room
+            // for later"): a newer ATV, not a broken file.
+            (2, _) if version == VERSION_5 => return Err(AtvError::UnsupportedVersion { version }),
             _ => return Err(AtvError::NotAtvVideo),
         };
-        // Versions 2 and 3 change only Robust repair; version 4 adds
-        // identities to either mode.
+        // Versions 2 and 3 change only Robust repair; versions 4 and 5 work
+        // with either mode.
         if (version == VERSION_2 || version == VERSION_3) && mode == Mode::Lossless {
             return Err(AtvError::NotAtvVideo);
         }
@@ -163,38 +220,108 @@ impl Header {
         let encrypted = flags & FLAG_ENCRYPTED != 0;
         let password_used = flags & FLAG_PASSWORD != 0;
         let key_file_used = flags & FLAG_KEY_FILE != 0;
-        let recipients = raw[9];
+        let count = raw[9];
         let signed = flags & FLAG_SIGNED != 0;
-        // The count and its flag agree, and identities only come with version 4.
-        if (flags & FLAG_RECIPIENTS != 0) != (recipients > 0)
-            || ((recipients > 0 || signed) != (version == VERSION_4))
-        {
-            return Err(AtvError::NotAtvVideo);
-        }
-        // An encrypted video needs at least one secret, a plain one has none.
-        if encrypted != (password_used || key_file_used || recipients > 0) {
+        // Checks every version shares (spec 6.6, strict parsing): the count
+        // and its flag agree, there are at most 64, and a password or key
+        // file is never combined with people.
+        if (flags & FLAG_RECIPIENTS != 0) != (count > 0) || count > MAX_SLOTS {
             return Err(AtvError::NotAtvVideo);
         }
         let mut salt = [0u8; 16];
         salt.copy_from_slice(&raw[24..40]);
         let mut nonce_prefix = [0u8; 19];
         nonce_prefix.copy_from_slice(&raw[40..59]);
-        Ok(Header {
+        let mut header = Header {
             version,
             mode,
             compressed: flags & FLAG_COMPRESSED != 0,
             encrypted,
             password_used,
             key_file_used,
-            recipients,
+            recipients: 0,
             signed,
             argon_memory_kib: le_u32(&raw[12..16]),
             argon_iterations: le_u32(&raw[16..20]),
             argon_parallelism: le_u32(&raw[20..24]),
             salt,
             nonce_prefix,
-        })
+            slots: 0,
+            commitment: [0; 32],
+        };
+        if version == VERSION_5 {
+            check_v5(raw, &mut header)?;
+            return Ok(header);
+        }
+        let recipients = count;
+        if recipients > 0 && (password_used || key_file_used) {
+            return Err(AtvError::NotAtvVideo);
+        }
+        // Identities only come with version 4.
+        if (recipients > 0 || signed) != (version == VERSION_4) {
+            return Err(AtvError::NotAtvVideo);
+        }
+        // An encrypted video needs at least one secret, a plain one has none.
+        if encrypted != (password_used || key_file_used || recipients > 0) {
+            return Err(AtvError::NotAtvVideo);
+        }
+        header.recipients = recipients;
+        Ok(header)
     }
+}
+
+/// The rules for a version 5 record: anything a version 5 writer never
+/// produces is refused (spec 6.6, review point 6). Fills in the slot count,
+/// the recipient count and the key commitment.
+fn check_v5(raw: &[u8; HEADER_LEN], header: &mut Header) -> Result<(), AtvError> {
+    let flags = raw[7];
+    let count = raw[9];
+    let unlock_rule = raw[10];
+    let secret = header.password_used || header.key_file_used;
+    let refuse = || Err(AtvError::NotAtvVideo);
+    if flags & !FLAGS_V5 != 0 || flags & FLAG_INDEXED == 0 {
+        return refuse();
+    }
+    // Other unlock rules (all of several groups) belong to a newer ATV.
+    if unlock_rule != 0 {
+        return Err(AtvError::UnsupportedVersion {
+            version: header.version,
+        });
+    }
+    if raw[11] != 0 || raw[91..HEADER_BODY_LEN].iter().any(|&byte| byte != 0) {
+        return refuse();
+    }
+    // A signed video keeps its signature inside the encryption.
+    if header.signed && !header.encrypted {
+        return refuse();
+    }
+    // Encrypted: at least one slot, and exactly one when it is the
+    // password slot. Plain: no slots and no secrets.
+    let slots_fit = if header.encrypted {
+        count >= 1 && (!secret || count == 1)
+    } else {
+        count == 0 && !secret
+    };
+    if !slots_fit {
+        return refuse();
+    }
+    let argon = raw[12..24].iter().any(|&byte| byte != 0);
+    if argon != header.password_used {
+        return refuse();
+    }
+    let mut commitment = [0u8; 32];
+    commitment.copy_from_slice(&raw[COMMITMENT]);
+    // The salt, nonce prefix and commitment are random on an encrypted video
+    // and zero on a plain one.
+    if !header.encrypted
+        && (header.salt != [0; 16] || header.nonce_prefix != [0; 19] || commitment != [0; 32])
+    {
+        return refuse();
+    }
+    header.slots = count;
+    header.recipients = if secret { 0 } else { count };
+    header.commitment = commitment;
+    Ok(())
 }
 
 /// Parity must be even and leave room for data in a 255-byte codeword.
@@ -304,6 +431,8 @@ mod tests {
             argon_parallelism: 4,
             salt: [7; 16],
             nonce_prefix: [9; 19],
+            slots: 0,
+            commitment: [0; 32],
         }
     }
 
@@ -364,11 +493,11 @@ mod tests {
     #[test]
     fn a_newer_version_is_reported_as_such() {
         let mut raw = sample().to_bytes();
-        raw[4] = 5;
+        raw[4] = 6;
         reseal(&mut raw);
         assert!(matches!(
             Header::from_bytes(&raw),
-            Err(AtvError::UnsupportedVersion { version: 5 })
+            Err(AtvError::UnsupportedVersion { version: 6 })
         ));
     }
 
@@ -546,5 +675,115 @@ mod tests {
         }
         assert!(matches!(find(&bits), Err(AtvError::NotAtvVideo)));
         assert!(matches!(find(&[0u8; 4050]), Err(AtvError::NotAtvVideo)));
+    }
+
+    fn v5_sample() -> Header {
+        let mut header = Header::v5(Mode::Lossless);
+        header.compressed = true;
+        header.encrypted = true;
+        header.slots = 2;
+        header.recipients = 2;
+        header.signed = true;
+        header.salt = [7; 16];
+        header.nonce_prefix = [9; 19];
+        header.commitment = [0xC3; 32];
+        header
+    }
+
+    #[test]
+    fn version_5_layout_is_the_documented_one() {
+        let header = v5_sample();
+        let raw = header.to_bytes();
+        assert_eq!(raw[4], 5);
+        assert_eq!(
+            raw[7],
+            FLAG_COMPRESSED | FLAG_ENCRYPTED | FLAG_RECIPIENTS | FLAG_SIGNED | FLAG_INDEXED
+        );
+        assert_eq!(raw[9], 2, "slot count");
+        assert_eq!(raw[10], 0, "unlock rule: any one slot");
+        assert_eq!(&raw[59..91], &[0xC3; 32], "key commitment");
+        assert_eq!(&raw[91..124], &[0; 33]);
+        assert_eq!(Header::from_bytes(&raw).unwrap(), header);
+
+        // A password slot: one slot, no people.
+        let mut password = Header::v5(Mode::Lossless);
+        password.encrypted = true;
+        password.password_used = true;
+        password.slots = 1;
+        password.argon_memory_kib = 64;
+        password.argon_iterations = 1;
+        password.argon_parallelism = 1;
+        password.salt = [1; 16];
+        password.commitment = [2; 32];
+        let read = Header::from_bytes(&password.to_bytes()).unwrap();
+        assert_eq!(read, password);
+        assert_eq!(read.recipients, 0);
+
+        let plain = Header::v5(Mode::Lossless);
+        assert_eq!(Header::from_bytes(&plain.to_bytes()).unwrap(), plain);
+    }
+
+    #[test]
+    fn version_5_refuses_what_its_writer_never_makes() {
+        let edits: [fn(&mut [u8; HEADER_LEN]); 12] = [
+            |raw| raw[7] |= 1 << 7,                // unknown flag
+            |raw| raw[7] &= !FLAG_INDEXED,         // indexed flag missing
+            |raw| raw[11] = 1,                     // reserved byte
+            |raw| raw[100] = 1,                    // reserved byte
+            |raw| raw[9] = 65,                     // too many slots
+            |raw| raw[9] = 0,                      // count without its flag
+            |raw| raw[7] |= FLAG_PASSWORD,         // password with people
+            |raw| raw[7] &= !FLAG_ENCRYPTED,       // signed but not encrypted
+            |raw| raw[12] = 1,                     // Argon2 without a password
+            |raw| raw[5] = 3,                      // unknown mode
+            |raw| {
+                // plain but with a salt
+                raw[7] = FLAG_INDEXED;
+                raw[9] = 0;
+            },
+            |raw| {
+                // a password slot must be the only slot
+                raw[7] = FLAG_ENCRYPTED | FLAG_PASSWORD | FLAG_RECIPIENTS | FLAG_INDEXED;
+                raw[12] = 1;
+            },
+        ];
+        for (number, edit) in edits.iter().enumerate() {
+            let mut raw = v5_sample().to_bytes();
+            edit(&mut raw);
+            reseal(&mut raw);
+            assert!(
+                matches!(Header::from_bytes(&raw), Err(AtvError::NotAtvVideo)),
+                "edit {number}"
+            );
+        }
+        // Reserved values that a newer ATV may use say "newer version".
+        for edit in [
+            (|raw: &mut [u8; HEADER_LEN]| raw[10] = 1) as fn(&mut [u8; HEADER_LEN]),
+            |raw| raw[5] = 2,
+        ] {
+            let mut raw = v5_sample().to_bytes();
+            edit(&mut raw);
+            reseal(&mut raw);
+            assert!(matches!(
+                Header::from_bytes(&raw),
+                Err(AtvError::UnsupportedVersion { version: 5 })
+            ));
+        }
+    }
+
+    #[test]
+    fn version_4_also_refuses_people_with_a_password_and_too_many_people() {
+        let mut header = Header::plain(Mode::Lossless);
+        header.version = VERSION_4;
+        header.encrypted = true;
+        header.recipients = 1;
+        let mut raw = header.to_bytes();
+        raw[7] |= FLAG_PASSWORD;
+        reseal(&mut raw);
+        assert!(matches!(Header::from_bytes(&raw), Err(AtvError::NotAtvVideo)));
+        let mut raw = header.to_bytes();
+        raw[9] = 65;
+        reseal(&mut raw);
+        assert!(matches!(Header::from_bytes(&raw), Err(AtvError::NotAtvVideo)));
     }
 }

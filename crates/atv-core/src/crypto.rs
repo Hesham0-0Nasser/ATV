@@ -409,21 +409,239 @@ pub(crate) fn unlock(protection: Option<&Protection>, header: &Header) -> Result
     )
 }
 
+// ------------------------------------------------------------- format 5
+
+const V5_STREAM_KEY_INFO: &[u8] = b"ATV v5 stream key";
+const V5_COMMITMENT_INFO: &[u8] = b"ATV v5 key commitment";
+const V5_PASSWORD_SLOT_INFO: &[u8] = b"ATV v5 password slot";
+/// Length of a password slot's body: the wrapped file key and its tag.
+pub(crate) const PASSWORD_SLOT_LEN: usize = KEY_LEN + TAG_LEN;
+
+/// The associated data every sealed chunk is bound to: the header's first
+/// 124 bytes, and for version 5 the SHA-256 of the slot block too, so the
+/// slots cannot be swapped after the fact even on an unsigned video.
+pub(crate) fn associated_data(
+    header: &Header,
+    raw: &[u8; HEADER_LEN],
+    slot_block: Option<&[u8]>,
+) -> Vec<u8> {
+    let mut associated = raw[..HEADER_BODY_LEN].to_vec();
+    if header.indexed() {
+        use sha2::Digest as _;
+        associated.extend_from_slice(&Sha256::digest(slot_block.unwrap_or_default()));
+    }
+    associated
+}
+
+fn hkdf_key(salt: &[u8], material: &[u8], info: &[&[u8]]) -> Result<Key, AtvError> {
+    let mut key: Key = Zeroizing::new([0u8; KEY_LEN]);
+    Hkdf::<Sha256>::new(Some(salt), material)
+        .expand_multi_info(info, key.as_mut_slice())
+        .map_err(|_| AtvError::Io(io::Error::other("key derivation failed")))?;
+    Ok(key)
+}
+
+/// Version 5: the key that seals the body, from the random file key.
+pub(crate) fn v5_stream_key(file_key: &Key, header: &Header) -> Result<Key, AtvError> {
+    hkdf_key(&header.salt, file_key.as_slice(), &[V5_STREAM_KEY_INFO])
+}
+
+/// Version 5: the commitment to the file key stored in the header, so every
+/// slot must hold the same key (spec 6.6, review point 4). Its own label
+/// keeps it unrelated to the stream key.
+pub(crate) fn v5_commitment(file_key: &Key, header: &Header) -> Result<[u8; 32], AtvError> {
+    let key = hkdf_key(
+        &header.salt,
+        file_key.as_slice(),
+        &[V5_COMMITMENT_INFO, &header.nonce_prefix],
+    )?;
+    Ok(*key)
+}
+
+/// Compare two byte strings in a time that does not depend on where they differ.
+pub(crate) fn same_bytes(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |diff, (x, y)| diff | (x ^ y)) == 0
+}
+
+/// Version 5, encode side: fill in the header's encryption fields with fresh
+/// random values, make the random file key and its commitment. `secrets`
+/// says whether a password and/or key file will form the one password slot;
+/// otherwise `people` person slots follow. Returns the file key.
+pub(crate) fn lock_v5(
+    protection: Option<&Protection>,
+    people: usize,
+    header: &mut Header,
+) -> Result<Key, AtvError> {
+    match protection {
+        Some(protection) => {
+            let password = protection.password();
+            let key_file = protection.key_file.as_deref();
+            if password.is_none() && key_file.is_none() {
+                return Err(AtvError::invalid(
+                    "encryption is on, so a password or a key file is needed",
+                ));
+            }
+            if let (Some(password), None) = (password, key_file)
+                && !password_strength(password.expose()).enough
+            {
+                return Err(AtvError::WeakPassword);
+            }
+            header.password_used = password.is_some();
+            header.key_file_used = key_file.is_some();
+            header.slots = 1;
+            if password.is_some() {
+                header.argon_memory_kib = ARGON_MEMORY_KIB;
+                header.argon_iterations = ARGON_ITERATIONS;
+                header.argon_parallelism = ARGON_PARALLELISM;
+            }
+        }
+        None => {
+            let count = u8::try_from(people)
+                .ok()
+                .filter(|&count| count > 0 && usize::from(count) <= crate::identity::MAX_RECIPIENTS)
+                .ok_or_else(|| {
+                    AtvError::invalid(format!(
+                        "a video can be locked for 1 to {} people",
+                        crate::identity::MAX_RECIPIENTS
+                    ))
+                })?;
+            header.slots = count;
+            header.recipients = count;
+        }
+    }
+    header.encrypted = true;
+    header.salt = random_bytes()?;
+    header.nonce_prefix = random_bytes()?;
+    let file_key: Key = Zeroizing::new(random_bytes()?);
+    header.commitment = v5_commitment(&file_key, header)?;
+    Ok(file_key)
+}
+
+/// The key that wraps the file key in a password slot: HKDF over the
+/// password's Argon2id key and the key file's key, whichever are used.
+fn password_slot_key(
+    password: Option<&SecretString>,
+    key_file: Option<&Path>,
+    header: &Header,
+) -> Result<Key, AtvError> {
+    let password_key = password
+        .map(|password| password_key(password, header))
+        .transpose()?;
+    let file_key = key_file.map(read_key_file).transpose()?;
+    let mut material = Zeroizing::new(Vec::with_capacity(2 * KEY_LEN));
+    for part in [password_key.as_ref(), file_key.as_ref()].into_iter().flatten() {
+        material.extend_from_slice(part.as_slice());
+    }
+    hkdf_key(&header.salt, &material, &[V5_PASSWORD_SLOT_INFO])
+}
+
+/// Version 5: the body of the password slot, the file key wrapped with the
+/// password and/or key file. `raw` is the finished header.
+pub(crate) fn seal_password_slot(
+    protection: &Protection,
+    file_key: &Key,
+    header: &Header,
+    raw: &[u8; HEADER_LEN],
+) -> Result<Vec<u8>, AtvError> {
+    let wrap = password_slot_key(
+        protection.password(),
+        protection.key_file.as_deref(),
+        header,
+    )?;
+    let mut wrapped = Zeroizing::new(**file_key);
+    let tag = XChaCha20Poly1305::new_from_slice(wrap.as_slice())
+        .map_err(|_| AtvError::Io(io::Error::other("bad key length")))?
+        // The wrap key is new for every video (its salt is), so a fixed nonce is safe.
+        .encrypt_inout_detached(
+            &XNonce::default(),
+            &raw[..HEADER_BODY_LEN],
+            InOutBuf::from(wrapped.as_mut_slice()),
+        )
+        .map_err(|_| AtvError::Io(io::Error::other("encryption failed")))?;
+    let mut slot = Vec::with_capacity(PASSWORD_SLOT_LEN);
+    slot.extend_from_slice(wrapped.as_slice());
+    slot.extend_from_slice(&tag);
+    Ok(slot)
+}
+
+/// Version 5, decode side: unwrap the file key from the password slot.
+/// `KeyRequired` when a needed secret is missing, `WrongKey` when the ones
+/// given do not open it.
+pub(crate) fn open_password_slot(
+    protection: Option<&Protection>,
+    slot: &[u8],
+    header: &Header,
+    raw: &[u8; HEADER_LEN],
+) -> Result<Key, AtvError> {
+    let password = protection.and_then(Protection::password);
+    let key_file = protection.and_then(|protection| protection.key_file.as_deref());
+    if (header.password_used && password.is_none()) || (header.key_file_used && key_file.is_none())
+    {
+        return Err(AtvError::KeyRequired {
+            password: header.password_used,
+            key_file: header.key_file_used,
+        });
+    }
+    let wrap = password_slot_key(
+        password.filter(|_| header.password_used),
+        key_file.filter(|_| header.key_file_used),
+        header,
+    )?;
+    if slot.len() != PASSWORD_SLOT_LEN {
+        return Err(AtvError::NotAtvVideo);
+    }
+    let mut file_key: Key = Zeroizing::new([0u8; KEY_LEN]);
+    file_key.copy_from_slice(&slot[..KEY_LEN]);
+    let tag: [u8; TAG_LEN] = slot[KEY_LEN..]
+        .try_into()
+        .map_err(|_| AtvError::NotAtvVideo)?;
+    XChaCha20Poly1305::new_from_slice(wrap.as_slice())
+        .map_err(|_| AtvError::Io(io::Error::other("bad key length")))?
+        .decrypt_inout_detached(
+            &XNonce::default(),
+            &raw[..HEADER_BODY_LEN],
+            InOutBuf::from(file_key.as_mut_slice()),
+            &tag.into(),
+        )
+        .map_err(|_| AtvError::WrongKey)?;
+    Ok(file_key)
+}
+
+/// Version 5: check a file key that a slot gave against the header's
+/// commitment, before any chunk is opened. A mismatch on a slot that
+/// unwrapped means the video was built to show different people different
+/// content: `Corrupt`, and nothing is written.
+pub(crate) fn check_commitment(file_key: &Key, header: &Header) -> Result<(), AtvError> {
+    let expected = v5_commitment(file_key, header)?;
+    if same_bytes(&expected, &header.commitment) {
+        Ok(())
+    } else {
+        Err(AtvError::Corrupt)
+    }
+}
+
 /// What the cipher needs besides the key: the nonce prefix and the header
 /// bytes that every chunk is bound to.
-struct Sealing {
+pub(crate) struct Sealing {
     cipher: XChaCha20Poly1305,
     prefix: [u8; 19],
-    associated: [u8; HEADER_BODY_LEN],
+    associated: Vec<u8>,
     counter: u32,
 }
 
 impl Sealing {
     fn new(key: &Key, header: &Header, raw: &[u8; HEADER_LEN]) -> io::Result<Self> {
+        Self::with_associated(key, header, associated_data(header, raw, None))
+    }
+
+    /// Sealing bound to `associated`, which [`associated_data`] makes.
+    pub(crate) fn with_associated(
+        key: &Key,
+        header: &Header,
+        associated: Vec<u8>,
+    ) -> io::Result<Self> {
         let cipher = XChaCha20Poly1305::new_from_slice(key.as_slice())
             .map_err(|_| io::Error::other("the cipher refused the key"))?;
-        let mut associated = [0u8; HEADER_BODY_LEN];
-        associated.copy_from_slice(&raw[..HEADER_BODY_LEN]);
         Ok(Sealing {
             cipher,
             prefix: header.nonce_prefix,
@@ -434,11 +652,34 @@ impl Sealing {
 
     /// Nonce = prefix (19 bytes), chunk counter (big-endian), last flag.
     fn nonce(&self, last: bool) -> XNonce {
+        self.nonce_at(self.counter, last)
+    }
+
+    fn nonce_at(&self, counter: u32, last: bool) -> XNonce {
         let mut nonce = [0u8; 24];
         nonce[..19].copy_from_slice(&self.prefix);
-        nonce[19..23].copy_from_slice(&self.counter.to_be_bytes());
+        nonce[19..23].copy_from_slice(&counter.to_be_bytes());
         nonce[23] = u8::from(last);
         XNonce::from(nonce)
+    }
+
+    /// Open one sealed chunk (ciphertext then its 16-byte tag) found anywhere
+    /// in the stream: each chunk's nonce is its counter, so it needs nothing
+    /// from the chunks around it (spec 6.6, restoring selected files).
+    /// `None` when it does not authenticate.
+    pub(crate) fn open_chunk(&self, counter: u32, last: bool, sealed: &[u8]) -> Option<Vec<u8>> {
+        let body_len = sealed.len().checked_sub(TAG_LEN)?;
+        let mut plain = sealed[..body_len].to_vec();
+        let tag: [u8; TAG_LEN] = sealed[body_len..].try_into().ok()?;
+        self.cipher
+            .decrypt_inout_detached(
+                &self.nonce_at(counter, last),
+                &self.associated,
+                InOutBuf::from(plain.as_mut_slice()),
+                &tag.into(),
+            )
+            .ok()?;
+        Some(plain)
     }
 
     fn advance(&mut self) -> io::Result<()> {
@@ -469,9 +710,13 @@ impl<W: Write> SealWriter<W> {
         header: &Header,
         raw: &[u8; HEADER_LEN],
     ) -> io::Result<Self> {
+        Self::with_sealing(inner, Sealing::new(key, header, raw)?)
+    }
+
+    pub(crate) fn with_sealing(inner: W, sealing: Sealing) -> io::Result<Self> {
         Ok(SealWriter {
             inner,
-            sealing: Sealing::new(key, header, raw)?,
+            sealing,
             buffer: vec![0u8; CHUNK_LEN],
             filled: 0,
         })
@@ -553,10 +798,14 @@ impl<'a, 'c, R: Read> OpenReader<'a, 'c, R> {
         raw: &[u8; HEADER_LEN],
         ctx: &'a Ctx<'c>,
     ) -> io::Result<Self> {
+        Self::with_sealing(inner, Sealing::new(key, header, raw)?, ctx)
+    }
+
+    pub(crate) fn with_sealing(inner: R, sealing: Sealing, ctx: &'a Ctx<'c>) -> io::Result<Self> {
         let sealed_len = CHUNK_LEN + TAG_LEN;
         let mut reader = OpenReader {
             inner,
-            sealing: Sealing::new(key, header, raw)?,
+            sealing,
             ctx,
             plain: vec![0u8; sealed_len],
             position: 0,

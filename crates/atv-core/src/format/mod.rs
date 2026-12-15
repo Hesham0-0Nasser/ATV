@@ -3,6 +3,7 @@
 pub(crate) mod block;
 pub(crate) mod grid;
 pub(crate) mod header;
+pub(crate) mod slots;
 
 use crate::types::{Mode, Resolution};
 
