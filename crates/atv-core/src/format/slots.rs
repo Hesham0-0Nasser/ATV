@@ -40,6 +40,7 @@ fn body_len(kind: u8) -> Option<usize> {
 }
 
 /// Size of a block holding `slots` slots of `kind`.
+#[cfg(test)]
 pub(crate) fn block_len(kind: u8, slots: usize) -> usize {
     BLOCK_HEADER_LEN + slots * (SLOT_HEADER_LEN + body_len(kind).unwrap_or_default())
 }
@@ -70,25 +71,6 @@ pub(crate) fn build(slots: &[Slot]) -> Result<Vec<u8>, AtvError> {
         block.extend_from_slice(&slot.body);
     }
     Ok(block)
-}
-
-/// How many bytes the slot block of a video with this header takes, read
-/// from its first bytes: the types decide the lengths, so the 8-byte block
-/// header and then each slot header are enough to know where the body
-/// starts. `Ok(Err(n))` asks for at least `n` bytes before it can tell.
-pub(crate) fn needed(header: &Header, start: &[u8]) -> Result<Result<usize, usize>, AtvError> {
-    if header.slots == 0 {
-        return Ok(Ok(0));
-    }
-    let mut at = BLOCK_HEADER_LEN;
-    for _ in 0..header.slots {
-        let Some(slot_header) = start.get(at..at + SLOT_HEADER_LEN) else {
-            return Ok(Err(at + SLOT_HEADER_LEN));
-        };
-        let len = usize::from(u16::from_le_bytes([slot_header[2], slot_header[3]]));
-        at += SLOT_HEADER_LEN + len;
-    }
-    Ok(Ok(at))
 }
 
 /// Parse the slot block of a version 5 header, strictly (spec "Strict
@@ -187,11 +169,11 @@ mod tests {
         assert_eq!(&block[..8], b"ATVS\x02\0\0\0");
         assert_eq!(&block[8..12], &[1, 0, 0x70, 0x06]);
         let header = people_header(2);
-        assert_eq!(needed(&header, &block[..10]).unwrap(), Err(12));
-        assert_eq!(needed(&header, &block[..12]).unwrap(), Err(1_664));
-        assert_eq!(needed(&header, &block).unwrap(), Ok(3_312));
         assert_eq!(parse(&header, &block).unwrap(), vec![person(1), person(2)]);
-        assert_eq!(person_stanzas(&parse(&header, &block).unwrap()).len(), 3_296);
+        assert_eq!(
+            person_stanzas(&parse(&header, &block).unwrap()).len(),
+            3_296
+        );
     }
 
     #[test]

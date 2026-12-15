@@ -529,7 +529,10 @@ fn password_slot_key(
         .transpose()?;
     let file_key = key_file.map(read_key_file).transpose()?;
     let mut material = Zeroizing::new(Vec::with_capacity(2 * KEY_LEN));
-    for part in [password_key.as_ref(), file_key.as_ref()].into_iter().flatten() {
+    for part in [password_key.as_ref(), file_key.as_ref()]
+        .into_iter()
+        .flatten()
+    {
         material.extend_from_slice(part.as_slice());
     }
     hkdf_key(&header.salt, &material, &[V5_PASSWORD_SLOT_INFO])

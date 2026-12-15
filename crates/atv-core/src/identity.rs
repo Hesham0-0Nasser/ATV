@@ -525,10 +525,9 @@ pub(crate) fn sign_over(
             // FIPS 204 ML-DSA.Sign: the message is 0, the context's length,
             // the context, then the message itself.
             let context_len = [0u8, label.len() as u8];
-            keys.dsa.expanded_key().sign_internal(
-                &[&context_len, label, &message],
-                &ml_dsa::B32::from(rnd),
-            )
+            keys.dsa
+                .expanded_key()
+                .sign_internal(&[&context_len, label, &message], &ml_dsa::B32::from(rnd))
         }
     };
     let mut block = Vec::with_capacity(SIGNATURE_LEN);

@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::crypto::Protection;
 use crate::ffmpeg::FfmpegTools;
+use crate::format::index::EntryKind;
 use crate::identity::{Identity, PublicIdentity, Signer};
 
 /// Frames per second of every ATV video in format version 1.
@@ -175,11 +176,54 @@ pub struct DecodeOptions {
     /// Your identity, for a video that was locked for people.
     pub identity: Option<Identity>,
     /// Restore only the entries these patterns match (format 5): an exact
-    /// path, a folder (everything under it), or a pattern with `*` and `?`
-    /// matched against the name or the whole path. Empty restores everything.
+    /// path, a folder (everything under it), a bare file or folder name found
+    /// anywhere, or a pattern with `*` and `?` matched against the name or the
+    /// whole path. Empty restores everything.
     pub only: Vec<String>,
     /// Resolved ffmpeg and ffprobe, from [`crate::find_ffmpeg`].
     pub tools: FfmpegTools,
+}
+
+/// What to list: a format 5 video and what opens it.
+#[derive(Debug, Clone)]
+pub struct ListOptions {
+    /// The ATV video to read.
+    pub video: PathBuf,
+    /// The password and/or key file, for an encrypted video.
+    pub protection: Option<Protection>,
+    /// Your identity, for a video that was locked for people.
+    pub identity: Option<Identity>,
+    /// Resolved ffmpeg and ffprobe, from [`crate::find_ffmpeg`].
+    pub tools: FfmpegTools,
+}
+
+/// One entry of a format 5 video's file list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedEntry {
+    /// The path inside the video, with `/` between folders.
+    pub path: String,
+    pub kind: EntryKind,
+    /// Bytes; 0 for a folder.
+    pub size: u64,
+    /// Last change, in seconds since 1970 (UTC).
+    pub modified: i64,
+    /// For a duplicate: the path of the file whose content it shares.
+    pub duplicate_of: Option<String>,
+    /// SHA-256 of the file's content.
+    pub sha256: [u8; 32],
+}
+
+/// A format 5 video's file list. It was checked against its hash, and
+/// against the signature when the video is signed.
+#[derive(Debug, Clone)]
+pub struct FileList {
+    pub entries: Vec<ListedEntry>,
+    /// Number of files (duplicates included, folders not).
+    pub files: u64,
+    /// Total size of the files.
+    pub total_bytes: u64,
+    /// Who signed the video, when it is signed. The signature was checked.
+    pub signer: Option<Signer>,
 }
 
 /// The step a job is on.

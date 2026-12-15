@@ -368,7 +368,10 @@ impl<'f, R: Read> PieceReader<'f, R> {
     /// table, the length of Z, and the reader, positioned after Z.
     pub(crate) fn finish(mut self) -> io::Result<(Vec<Piece>, Vec<u8>, u64, R)> {
         io::copy(&mut self, &mut io::sink())?;
-        let table = self.table.take().ok_or_else(|| (self.fail)(AtvError::Corrupt))?;
+        let table = self
+            .table
+            .take()
+            .ok_or_else(|| (self.fail)(AtvError::Corrupt))?;
         Ok((self.seen, table, self.z_len, self.inner))
     }
 }
@@ -449,7 +452,10 @@ mod tests {
             let (mut z, pieces, table, z_len) = pack(&data, level, 128 * 1024);
             assert_eq!(z_len, z.len() as u64);
             assert_eq!(pieces.len(), 4);
-            assert_eq!(parse_seek_table(&table, 128 * 1024, data.len() as u64).unwrap(), pieces);
+            assert_eq!(
+                parse_seek_table(&table, 128 * 1024, data.len() as u64).unwrap(),
+                pieces
+            );
             // Bytes after Z (the file list, signature and trailer) stay unread.
             z.extend_from_slice(b"after");
             let (tar, seen, read_table, read_len, left) = unpack_all(&z);
@@ -489,7 +495,9 @@ mod tests {
         let mut short_middle = pieces.clone();
         short_middle[0].unpacked -= 1;
         short_middle[3].unpacked += 1;
-        assert!(parse_seek_table(&seek_table(&short_middle), 64 * 1024, data.len() as u64).is_err());
+        assert!(
+            parse_seek_table(&seek_table(&short_middle), 64 * 1024, data.len() as u64).is_err()
+        );
         let mut bad_magic = table.clone();
         let end = bad_magic.len() - 1;
         bad_magic[end] ^= 1;

@@ -61,6 +61,9 @@ pub fn decode(
 }
 
 fn run(opts: &DecodeOptions, ctx: &Ctx) -> Result<DecodeReport, AtvError> {
+    if !opts.only.is_empty() {
+        return crate::selective::decode_only(opts, ctx);
+    }
     ctx.emit_now();
     let stream = ffmpeg::probe_stream(&opts.tools, &opts.video)?;
     let sizing = sizing(&opts.tools, &opts.video, &stream)?;
@@ -339,7 +342,7 @@ pub(crate) fn unlock_v5(
 
 /// The most a format 5 body may hold after Z: the packed file list (at most
 /// its unpacked limit, plus room for zstd's framing), a signature, the trailer.
-const MAX_TAIL: u64 = index::MAX_INDEX_LEN as u64 + 1024 * 1024 + SIGNATURE_LEN as u64;
+pub(crate) const MAX_TAIL: u64 = index::MAX_INDEX_LEN as u64 + 1024 * 1024 + SIGNATURE_LEN as u64;
 
 /// The body's sealing for a format 5 video: its stream key, bound to the
 /// header and the slot block.
@@ -544,7 +547,7 @@ pub(crate) fn restore<S: FrameSource>(
 }
 
 /// Apply the top-level renames made while moving items into the output folder.
-fn renamed(path: &Path, moved: &[(OsString, OsString)]) -> PathBuf {
+pub(crate) fn renamed(path: &Path, moved: &[(OsString, OsString)]) -> PathBuf {
     let mut parts = path.components();
     let Some(first) = parts.next() else {
         return path.to_path_buf();
@@ -610,7 +613,7 @@ pub fn probe(video: &Path, tools: &FfmpegTools) -> Result<VideoInfo, AtvError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::fs;
 
     use super::*;
@@ -639,6 +642,11 @@ mod tests {
         raw: [u8; HEADER_LEN],
         key: Option<Key>,
         sha256: [u8; 32],
+    }
+
+    /// A format 4 video of `inputs`, for tests elsewhere.
+    pub(crate) fn encode_frames_v4(inputs: &[PathBuf]) -> Vec<Vec<u8>> {
+        encode_to_memory(inputs, true, None).frames
     }
 
     fn encode_to_memory(
@@ -1913,7 +1921,7 @@ pub(crate) mod v5_tests {
     use std::fs;
 
     use super::*;
-    use crate::encode::{LockedV5, lock_video_v5, write_video_v5};
+    use crate::encode::{lock_video_v5, write_video_v5};
     use crate::frames::tests::{MemorySink, MemorySource};
     use crate::identity::PublicIdentity;
     use crate::identity_file::{generate_identity, read_identity};
@@ -1932,7 +1940,6 @@ pub(crate) mod v5_tests {
     /// A format 5 video held in memory.
     pub(crate) struct EncodedV5 {
         pub frames: Vec<Vec<u8>>,
-        pub locked: LockedV5,
         pub sha256: [u8; 32],
     }
 
@@ -1948,7 +1955,12 @@ pub(crate) mod v5_tests {
         signer: None,
     };
 
-    pub(crate) fn encode_v5(inputs: &[PathBuf], mode: Mode, compress: bool, lock: &Lock) -> EncodedV5 {
+    pub(crate) fn encode_v5(
+        inputs: &[PathBuf],
+        mode: Mode,
+        compress: bool,
+        lock: &Lock,
+    ) -> EncodedV5 {
         with_ctx(|ctx| {
             let mut plan = archive::plan(inputs, ctx).unwrap();
             archive::order_for_index(&mut plan);
@@ -1977,7 +1989,6 @@ pub(crate) mod v5_tests {
             .unwrap();
             EncodedV5 {
                 frames: sink.frames,
-                locked,
                 sha256,
             }
         })
@@ -2012,15 +2023,27 @@ pub(crate) mod v5_tests {
     }
 
     pub(crate) fn assert_sample(out: &Path) {
-        assert_eq!(fs::read(out.join("album/one.bin")).unwrap(), noise(300_000, 1));
+        assert_eq!(
+            fs::read(out.join("album/one.bin")).unwrap(),
+            noise(300_000, 1)
+        );
         assert_eq!(
             fs::read(out.join("album/raw/copy of one.bin")).unwrap(),
             noise(300_000, 1)
         );
         assert_eq!(fs::read(out.join("album/raw/two.txt")).unwrap(), b"two");
-        assert_eq!(fs::read(out.join("album/raw/deeper/empty.txt")).unwrap(), b"");
-        assert_eq!(fs::read(out.join("album/big.bin")).unwrap(), noise(9_000_000, 5));
-        assert_eq!(fs::read(out.join("notes.txt")).unwrap(), b"remember the milk");
+        assert_eq!(
+            fs::read(out.join("album/raw/deeper/empty.txt")).unwrap(),
+            b""
+        );
+        assert_eq!(
+            fs::read(out.join("album/big.bin")).unwrap(),
+            noise(9_000_000, 5)
+        );
+        assert_eq!(
+            fs::read(out.join("notes.txt")).unwrap(),
+            b"remember the milk"
+        );
     }
 
     pub(crate) fn person(dir: &Path, name: &str) -> (Identity, PublicIdentity) {
@@ -2073,7 +2096,12 @@ pub(crate) mod v5_tests {
             key_file: None,
         };
         assert!(matches!(
-            restore_v5(encoded.frames.clone(), &dir.path().join("b"), Some(&wrong), None),
+            restore_v5(
+                encoded.frames.clone(),
+                &dir.path().join("b"),
+                Some(&wrong),
+                None
+            ),
             Err(AtvError::WrongKey)
         ));
         let out = dir.path().join("c");
@@ -2112,5 +2140,70 @@ pub(crate) mod v5_tests {
             restore_v5(encoded.frames, &dir.path().join("x"), None, Some(&alice)),
             Err(AtvError::NotARecipient)
         ));
+    }
+
+    #[test]
+    fn the_signature_covers_the_slots_and_the_file_list() {
+        // Someone who can open a video must not be able to pass it on to
+        // others, re-locked, under the first signer's name: the new slots
+        // change what was signed.
+        let dir = tempfile::tempdir().unwrap();
+        let (alice, _) = person(dir.path(), "Alice");
+        let raw = Header::v5(Mode::Lossless).to_bytes();
+        let slots_for_bob = [1u8; 32];
+        let slots_for_carol = [2u8; 32];
+        let index = [3u8; 32];
+        let signed = Signed::Indexed {
+            slots: &slots_for_bob,
+            index: &index,
+        };
+        let block = identity::sign_over(&alice, &raw, signed, None).unwrap();
+        assert_eq!(
+            identity::verify_over(&block, &raw, signed).unwrap().name,
+            "Alice"
+        );
+        for changed in [
+            Signed::Indexed {
+                slots: &slots_for_carol,
+                index: &index,
+            },
+            Signed::Indexed {
+                slots: &slots_for_bob,
+                index: &[4u8; 32],
+            },
+            Signed::Files(&index),
+        ] {
+            assert!(matches!(
+                identity::verify_over(&block, &raw, changed),
+                Err(AtvError::BadSignature)
+            ));
+        }
+    }
+
+    #[test]
+    fn a_file_key_that_does_not_match_the_commitment_is_refused() {
+        let mut header = Header::v5(Mode::Lossless);
+        let file_key = crypto::lock_v5(Some(&password()), 0, &mut header).unwrap();
+        crypto::check_commitment(&file_key, &header).unwrap();
+        let mut other = header.clone();
+        other.commitment[0] ^= 1;
+        assert!(matches!(
+            crypto::check_commitment(&file_key, &other),
+            Err(AtvError::Corrupt)
+        ));
+    }
+
+    #[test]
+    fn a_v5_video_cut_short_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let inputs = sample(dir.path());
+        let protection = password();
+        for protection in [None, Some(&protection)] {
+            let encoded = encode_v5(&inputs, Mode::Lossless, true, &Lock { protection, ..OPEN });
+            let mut frames = encoded.frames;
+            frames.pop();
+            let result = restore_v5(frames, &dir.path().join("cut"), protection, None);
+            assert!(matches!(result, Err(AtvError::Truncated)), "{result:?}");
+        }
     }
 }

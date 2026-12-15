@@ -299,7 +299,7 @@ pub(crate) struct Trailer {
 }
 
 impl Trailer {
-    pub(crate) fn to_bytes(&self) -> [u8; TRAILER_LEN] {
+    pub(crate) fn to_bytes(self) -> [u8; TRAILER_LEN] {
         let mut out = [0u8; TRAILER_LEN];
         out[..8].copy_from_slice(TRAILER_MAGIC);
         out[8..16].copy_from_slice(&self.z_len.to_le_bytes());
@@ -374,9 +374,33 @@ pub(crate) mod tests {
             table_sha256: [2; 32],
             entries: vec![
                 entry(EntryKind::Folder, "docs", 0, 0, 512, 0, NOT_A_DUPLICATE),
-                entry(EntryKind::File, "docs/a.txt", 5, 512, 1_024, 7, NOT_A_DUPLICATE),
-                entry(EntryKind::File, "docs/b.pdf", 900, 1_536, 2_048, 8, NOT_A_DUPLICATE),
-                entry(EntryKind::Duplicate, "docs/copy of a.txt", 5, 3_072, 1_024, 7, 1),
+                entry(
+                    EntryKind::File,
+                    "docs/a.txt",
+                    5,
+                    512,
+                    1_024,
+                    7,
+                    NOT_A_DUPLICATE,
+                ),
+                entry(
+                    EntryKind::File,
+                    "docs/b.pdf",
+                    900,
+                    1_536,
+                    2_048,
+                    8,
+                    NOT_A_DUPLICATE,
+                ),
+                entry(
+                    EntryKind::Duplicate,
+                    "docs/copy of a.txt",
+                    5,
+                    3_072,
+                    1_024,
+                    7,
+                    1,
+                ),
             ],
         }
     }
@@ -393,7 +417,8 @@ pub(crate) mod tests {
 
     #[test]
     fn strict_parsing_refuses_what_a_writer_never_makes() {
-        let edits: Vec<Box<dyn Fn(&mut Index)>> = vec![
+        type Edit = Box<dyn Fn(&mut Index)>;
+        let edits: Vec<Edit> = vec![
             Box::new(|index| index.entries[1].path = "/etc/passwd".into()),
             Box::new(|index| index.entries[1].path = "docs/../../x".into()),
             Box::new(|index| index.entries[1].path = "docs//x".into()),

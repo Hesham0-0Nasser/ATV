@@ -9,9 +9,9 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use atv_core::{
-    AtvError, CancelToken, Cell, DecodeOptions, EncodeOptions, Event, FfmpegTools, Identity,
-    IdentityLock, LockWith, Mode, Protection, Resolution, SecretString, Stage, VideoInfo,
-    write_public_identity,
+    AtvError, CancelToken, Cell, DecodeOptions, EncodeOptions, EntryKind, Event, FfmpegTools,
+    Identity, IdentityLock, ListOptions, LockWith, Mode, Protection, Resolution, SecretString,
+    Stage, VideoInfo, write_public_identity,
 };
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
@@ -32,6 +32,9 @@ enum Command {
     Encode(EncodeArgs),
     /// Turn a video back into the original files
     Decode(DecodeArgs),
+    /// List the files in a video without restoring them (videos made
+    /// since format 5)
+    List(ListArgs),
     /// Show what a video says about itself
     Info {
         /// The ATV video to look at
@@ -161,10 +164,16 @@ struct EncodeArgs {
         conflicts_with_all = ["no_encrypt", "password", "password_stdin", "key_file"]
     )]
     to: Vec<PathBuf>,
-    /// Sign the video with your identity file (.atvid). The signature is kept
-    /// inside the encryption, so only people who can open the video see it
-    #[arg(long, value_name = "FILE", conflicts_with = "no_encrypt")]
+    /// Sign the video with your identity file (.atvid). In a locked video the
+    /// signature is kept inside the encryption, so only people who can open it
+    /// see it. With --no-encrypt the video is a public post: anyone can open it
+    /// and check who signed it (`atv list` checks without restoring anything)
+    #[arg(long, value_name = "FILE")]
     sign: Option<PathBuf>,
+    /// Write format 4, for people whose ATV is older. It has no list of
+    /// files, so it can only be listed and restored whole
+    #[arg(long)]
+    older_format: bool,
 }
 
 #[derive(Args)]
@@ -174,6 +183,26 @@ struct DecodeArgs {
     /// Folder to restore into (existing files are never overwritten)
     #[arg(short, long)]
     output: PathBuf,
+    /// Read the password from the first line of standard input
+    #[arg(long)]
+    password_stdin: bool,
+    /// The key file the video was locked with
+    #[arg(long, value_name = "FILE")]
+    key_file: Option<PathBuf>,
+    /// Your identity file (.atvid), for a video locked for specific people
+    #[arg(long, value_name = "FILE")]
+    identity: Option<PathBuf>,
+    /// Restore only this file or folder (a path as `atv list` shows it), or
+    /// the files whose name or path fits a pattern with * and ?. Repeat for
+    /// more. Only the parts of the video that hold them are read
+    #[arg(long, value_name = "PATH")]
+    only: Vec<String>,
+}
+
+#[derive(Args)]
+struct ListArgs {
+    /// The ATV video to read
+    video: PathBuf,
     /// Read the password from the first line of standard input
     #[arg(long)]
     password_stdin: bool,
@@ -267,6 +296,7 @@ fn run(command: Command, cancel: &CancelToken) -> Result<(), AtvError> {
     match command {
         Command::Encode(args) => encode(args, atv_core::find_ffmpeg(None)?, cancel),
         Command::Decode(args) => decode(args, atv_core::find_ffmpeg(None)?, cancel),
+        Command::List(args) => list(args, atv_core::find_ffmpeg(None)?, cancel),
         Command::Info { video } => {
             let info = atv_core::probe(&video, &atv_core::find_ffmpeg(None)?)?;
             print_info(&video, &info);
@@ -537,6 +567,7 @@ fn encode(args: EncodeArgs, tools: FfmpegTools, cancel: &CancelToken) -> Result<
         } else {
             atv_core::VideoCodec::H264
         },
+        older_format: args.older_format,
         tools,
     };
     let mut progress = ProgressLine::new();
@@ -618,17 +649,21 @@ fn encode(args: EncodeArgs, tools: FfmpegTools, cancel: &CancelToken) -> Result<
     Ok(())
 }
 
-fn decode(args: DecodeArgs, tools: FfmpegTools, cancel: &CancelToken) -> Result<(), AtvError> {
-    // Look at the header first, so only the secrets the video needs are asked for.
-    let info = atv_core::probe(&args.video, &tools)?;
+/// What opens a video: only the secrets its header says it needs are asked for.
+fn secrets(
+    info: &VideoInfo,
+    password_stdin: bool,
+    key_file: Option<PathBuf>,
+    identity: Option<&Path>,
+) -> Result<(Option<Protection>, Option<Identity>), AtvError> {
     let identity = if info.needs_identity {
-        let path = args.identity.as_deref().ok_or(AtvError::IdentityRequired)?;
+        let path = identity.ok_or(AtvError::IdentityRequired)?;
         Some(open_identity(path)?)
     } else {
         None
     };
     let protection = if info.encrypted && !info.needs_identity {
-        if info.needs_key_file && args.key_file.is_none() {
+        if info.needs_key_file && key_file.is_none() {
             return Err(AtvError::KeyRequired {
                 password: info.needs_password,
                 key_file: true,
@@ -636,23 +671,100 @@ fn decode(args: DecodeArgs, tools: FfmpegTools, cancel: &CancelToken) -> Result<
         }
         let password = if !info.needs_password {
             None
-        } else if args.password_stdin {
+        } else if password_stdin {
             Some(password_from_stdin()?)
         } else {
             Some(ask_password("Password: ")?)
         };
-        Some(Protection {
-            password,
-            key_file: args.key_file,
-        })
+        Some(Protection { password, key_file })
     } else {
         None
     };
+    Ok((protection, identity))
+}
+
+/// Videos from before format 5 have no list of files.
+fn needs_file_list(info: &VideoInfo, what: &str) -> Result<(), AtvError> {
+    if info.format_version < 5 {
+        eprintln!(
+            "This video was made before ATV kept a list of files (format {}), so {what}.",
+            info.format_version
+        );
+        return Err(AtvError::InvalidInput {
+            message: "the video has no list of files".to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn list(args: ListArgs, tools: FfmpegTools, cancel: &CancelToken) -> Result<(), AtvError> {
+    let info = atv_core::probe(&args.video, &tools)?;
+    needs_file_list(&info, "restore it with `atv decode` to see what is inside")?;
+    let (protection, identity) = secrets(
+        &info,
+        args.password_stdin,
+        args.key_file,
+        args.identity.as_deref(),
+    )?;
+    let options = ListOptions {
+        video: args.video,
+        protection,
+        identity,
+        tools,
+    };
+    let mut progress = ProgressLine::new();
+    let result = atv_core::list(&options, &mut |event| progress.show(&event), cancel);
+    progress.clear();
+    let list = result?;
+    for entry in &list.entries {
+        match entry.kind {
+            EntryKind::Folder => println!("{:>10}  {}/", "", entry.path),
+            EntryKind::File => println!("{:>10}  {}", human_bytes(entry.size), entry.path),
+            EntryKind::Duplicate => println!(
+                "{:>10}  {}  (same as {}, stored once)",
+                human_bytes(entry.size),
+                entry.path,
+                entry.duplicate_of.as_deref().unwrap_or("another file")
+            ),
+        }
+    }
+    println!(
+        "{} ({})",
+        plural(list.files, "file"),
+        human_bytes(list.total_bytes)
+    );
+    if let Some(signer) = &list.signer {
+        println!("Signed by {} ({})", signer.name, signer.fingerprint);
+        println!(
+            "  The signature is valid, but anyone can choose any name: check the fingerprint with the sender."
+        );
+    }
+    println!(
+        "To restore some of them: atv decode {} -o <folder> --only <path>",
+        options.video.display()
+    );
+    Ok(())
+}
+
+fn decode(args: DecodeArgs, tools: FfmpegTools, cancel: &CancelToken) -> Result<(), AtvError> {
+    // Look at the header first, so only the secrets the video needs are asked for.
+    let info = atv_core::probe(&args.video, &tools)?;
+    if !args.only.is_empty() {
+        needs_file_list(&info, "it can only be restored whole: leave out --only")?;
+    }
+    let (protection, identity) = secrets(
+        &info,
+        args.password_stdin,
+        args.key_file,
+        args.identity.as_deref(),
+    )?;
+    let partial = !args.only.is_empty();
     let options = DecodeOptions {
         video: args.video,
         output_dir: args.output,
         protection,
         identity,
+        only: args.only,
         tools,
     };
     let mut progress = ProgressLine::new();
@@ -670,7 +782,11 @@ fn decode(args: DecodeArgs, tools: FfmpegTools, cancel: &CancelToken) -> Result<
         let name = item.file_name().unwrap_or(item.as_os_str());
         println!("  {}", Path::new(name).display());
     }
-    println!("Integrity confirmed (SHA-256 {})", hex(&report.sha256));
+    if partial {
+        println!("Each restored file matched its SHA-256 in the video's list of files");
+    } else {
+        println!("Integrity confirmed (SHA-256 {})", hex(&report.sha256));
+    }
     if let Some(signer) = &report.signer {
         println!("Signed by {} ({})", signer.name, signer.fingerprint);
         println!(
@@ -720,8 +836,20 @@ fn print_info(video: &Path, info: &VideoInfo) {
     };
     println!("Encrypted:   {}{needs}", yes_no(info.encrypted));
     println!("Compressed:  {}", yes_no(info.compressed));
+    if info.format_version >= 5 {
+        println!("File list:   yes (atv list shows it; atv decode --only restores part)");
+    } else {
+        println!(
+            "File list:   no (format {}: restored whole)",
+            info.format_version
+        );
+    }
     if info.signed {
-        println!("Signed:      yes (who signed is shown once you open it)");
+        if info.encrypted {
+            println!("Signed:      yes (who signed is shown once you open it)");
+        } else {
+            println!("Signed:      yes (atv list checks it and shows who signed)");
+        }
     }
     if let Some(seconds) = info.seconds {
         let frames = info

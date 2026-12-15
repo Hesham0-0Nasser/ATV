@@ -69,6 +69,15 @@ impl<'a> Ctx<'a> {
         self.failure.borrow_mut().take().unwrap_or(fallback)
     }
 
+    /// Forget a parked error that was handled (a retry from another place in
+    /// the video). A parked `Cancelled` is kept.
+    pub(crate) fn clear_failure(&self) {
+        let mut slot = self.failure.borrow_mut();
+        if !matches!(*slot, Some(AtvError::Cancelled)) {
+            *slot = None;
+        }
+    }
+
     /// Returns an error (and parks `Cancelled`) once the job has been cancelled.
     pub(crate) fn check_cancel(&self) -> io::Result<()> {
         if self.cancel.is_cancelled() {

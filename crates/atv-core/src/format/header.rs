@@ -291,10 +291,8 @@ fn check_v5(raw: &[u8; HEADER_LEN], header: &mut Header) -> Result<(), AtvError>
     if raw[11] != 0 || raw[91..HEADER_BODY_LEN].iter().any(|&byte| byte != 0) {
         return refuse();
     }
-    // A signed video keeps its signature inside the encryption.
-    if header.signed && !header.encrypted {
-        return refuse();
-    }
+    // A signed video that is not locked is allowed: a public post that
+    // anyone can open and check (the signature is then readable by all).
     // Encrypted: at least one slot, and exactly one when it is the
     // password slot. Plain: no slots and no secrets.
     let slots_fit = if header.encrypted {
@@ -721,21 +719,26 @@ mod tests {
 
         let plain = Header::v5(Mode::Lossless);
         assert_eq!(Header::from_bytes(&plain.to_bytes()).unwrap(), plain);
+
+        // Signed but open to anyone: a public post.
+        let mut public = Header::v5(Mode::Lossless);
+        public.signed = true;
+        assert_eq!(Header::from_bytes(&public.to_bytes()).unwrap(), public);
     }
 
     #[test]
     fn version_5_refuses_what_its_writer_never_makes() {
         let edits: [fn(&mut [u8; HEADER_LEN]); 12] = [
-            |raw| raw[7] |= 1 << 7,                // unknown flag
-            |raw| raw[7] &= !FLAG_INDEXED,         // indexed flag missing
-            |raw| raw[11] = 1,                     // reserved byte
-            |raw| raw[100] = 1,                    // reserved byte
-            |raw| raw[9] = 65,                     // too many slots
-            |raw| raw[9] = 0,                      // count without its flag
-            |raw| raw[7] |= FLAG_PASSWORD,         // password with people
-            |raw| raw[7] &= !FLAG_ENCRYPTED,       // signed but not encrypted
-            |raw| raw[12] = 1,                     // Argon2 without a password
-            |raw| raw[5] = 3,                      // unknown mode
+            |raw| raw[7] |= 1 << 7,          // unknown flag
+            |raw| raw[7] &= !FLAG_INDEXED,   // indexed flag missing
+            |raw| raw[11] = 1,               // reserved byte
+            |raw| raw[100] = 1,              // reserved byte
+            |raw| raw[9] = 65,               // too many slots
+            |raw| raw[9] = 0,                // count without its flag
+            |raw| raw[7] |= FLAG_PASSWORD,   // password with people
+            |raw| raw[7] &= !FLAG_ENCRYPTED, // slots but not encrypted
+            |raw| raw[12] = 1,               // Argon2 without a password
+            |raw| raw[5] = 3,                // unknown mode
             |raw| {
                 // plain but with a salt
                 raw[7] = FLAG_INDEXED;
@@ -780,10 +783,16 @@ mod tests {
         let mut raw = header.to_bytes();
         raw[7] |= FLAG_PASSWORD;
         reseal(&mut raw);
-        assert!(matches!(Header::from_bytes(&raw), Err(AtvError::NotAtvVideo)));
+        assert!(matches!(
+            Header::from_bytes(&raw),
+            Err(AtvError::NotAtvVideo)
+        ));
         let mut raw = header.to_bytes();
         raw[9] = 65;
         reseal(&mut raw);
-        assert!(matches!(Header::from_bytes(&raw), Err(AtvError::NotAtvVideo)));
+        assert!(matches!(
+            Header::from_bytes(&raw),
+            Err(AtvError::NotAtvVideo)
+        ));
     }
 }

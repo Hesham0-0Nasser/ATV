@@ -442,11 +442,9 @@ pub(crate) fn lock_video_v5(
         ));
     }
     if protection.is_none() && recipients.is_empty() {
-        if signed {
-            return Err(AtvError::invalid(
-                "a signed video must be locked: the signature is kept inside the encryption",
-            ));
-        }
+        // Not locked. A signature is still allowed: anyone can open the
+        // video and check who signed it (a public post).
+        header.signed = signed;
         return Ok(LockedV5 {
             key: None,
             raw: header.to_bytes(),
@@ -498,8 +496,7 @@ pub(crate) fn write_video_v5<S: FrameSink>(
     frames.write_all(&locked.slot_block)?;
     let mut body = match &locked.key {
         Some(key) => {
-            let associated =
-                crypto::associated_data(header, &locked.raw, Some(&locked.slot_block));
+            let associated = crypto::associated_data(header, &locked.raw, Some(&locked.slot_block));
             Body::Sealed(Box::new(SealWriter::with_sealing(
                 &mut frames,
                 Sealing::with_associated(key, header, associated)?,

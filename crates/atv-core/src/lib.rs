@@ -43,6 +43,7 @@ mod lab;
 mod ldpc;
 mod progress;
 mod robust;
+mod selective;
 mod stream;
 #[cfg(test)]
 mod testutil;
@@ -59,6 +60,7 @@ pub use decode::{decode, probe};
 pub use encode::{encode, estimate, estimate_packed, measure_packed};
 pub use error::AtvError;
 pub use ffmpeg::{FfmpegTools, find_ffmpeg};
+pub use format::index::EntryKind;
 pub use identity::{Identity, MAX_NAME_LEN, MAX_RECIPIENTS, PublicIdentity, Signer};
 pub use identity_file::{
     DeviceKeystore, IdentityFileInfo, IdentityLock, LockWith, create_identity, generate_identity,
@@ -67,13 +69,15 @@ pub use identity_file::{
 };
 pub use invite::{APP_LINK_BASE, ContactId, Invite, InviteScanner, QR_PART_DATA, ScanProgress};
 pub use lab::{DamageReport, measure_damage};
+pub use selective::list;
 pub use tools::{
     Release, Tool, install as install_tool, is_newer, latest_release, managed_program,
     program_file, program_version,
 };
 pub use types::{
     CancelToken, Cell, DecodeOptions, DecodeReport, EncodeOptions, EncodeReport, Estimate, Event,
-    FPS, Mode, Preview, Resolution, RestoredFile, Stage, VideoCodec, VideoInfo,
+    FPS, FileList, ListOptions, ListedEntry, Mode, Preview, Resolution, RestoredFile, Stage,
+    VideoCodec, VideoInfo,
 };
 pub use youtube::{
     DownloadProgress, OnlineVideo, YouTubeLink, YtDlp, download as download_youtube,

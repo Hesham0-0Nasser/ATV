@@ -38,6 +38,7 @@ fn decode_as(
         output_dir: out.to_path_buf(),
         protection: None,
         identity: identity.cloned(),
+        only: Vec::new(),
         tools: tools.clone(),
     };
     atv_core::decode(&options, &mut |_| {}, &atv_core::CancelToken::new())

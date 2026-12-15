@@ -293,7 +293,8 @@ pub(crate) fn hash_files(plan: &Plan, ctx: &Ctx) -> Result<Vec<Option<[u8; 32]>>
             hashes.push(None);
             continue;
         }
-        let mut file = File::open(&entry.source).map_err(|error| unreadable(&entry.source, &error))?;
+        let mut file =
+            File::open(&entry.source).map_err(|error| unreadable(&entry.source, &error))?;
         let mut hasher = Sha256::new();
         loop {
             ctx.check_cancel()?;
@@ -498,6 +499,7 @@ pub(crate) struct Extracted {
 /// Safety rules: an entry with an absolute path or a `..` part is refused, a
 /// link that points outside `dest` is refused, no link is ever created, and
 /// no existing file is ever replaced.
+#[cfg(test)]
 pub(crate) fn extract<R: Read>(reader: R, dest: &Path, ctx: &Ctx) -> Result<Extracted, AtvError> {
     extract_with(reader, dest, false, ctx)
 }
@@ -556,9 +558,10 @@ pub(crate) fn extract_with<R: Read>(
                 size,
             });
         } else if copy_hard_links && kind.is_hard_link() {
-            let link_target = entry.link_name().map_err(corrupt)?.ok_or_else(|| {
-                ctx.fail(AtvError::Corrupt)
-            })?;
+            let link_target = entry
+                .link_name()
+                .map_err(corrupt)?
+                .ok_or_else(|| ctx.fail(AtvError::Corrupt))?;
             check_link(&raw_path, &relative, &link_target, true)?;
             let original = safe_relative(&link_target)?;
             if !restored.contains(&original) {
