@@ -6,15 +6,20 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use crate::archive::{self, Plan};
-use crate::crypto::{self, CHUNK_LEN, Key, Protection, SealWriter, TAG_LEN};
+use sha2::{Digest, Sha256};
+
+use crate::crypto::{self, CHUNK_LEN, Key, Protection, SealWriter, Sealing, TAG_LEN};
 use crate::decode::read_video;
 use crate::error::AtvError;
 use crate::ffmpeg::{Decoder, Encoder};
 use crate::format::block::BLOCK_HEADER_LEN;
 use crate::format::header::{HEADER_LEN, Header, VERSION_3, VERSION_4};
+use crate::format::index::{self, Index, TRAILER_LEN, Trailer};
+use crate::format::seekable::{self, PIECE_SIZE, PieceWriter};
+use crate::format::slots::{self, Slot};
 use crate::format::{Layout, payload_len};
 use crate::frames::{FrameSink, FrameSource, FrameWriter, HEADER_FRAMES};
-use crate::identity::{self, Identity, PublicIdentity, SIGNATURE_LEN};
+use crate::identity::{self, Identity, PublicIdentity, SIGNATURE_LEN, STANZA_LEN, Signed};
 use crate::progress::Ctx;
 use crate::robust::{GROUP_FRAMES, GroupRepair};
 use crate::stream::{HASH_LEN, HashingWriter};
@@ -130,6 +135,9 @@ fn run(opts: &EncodeOptions, ctx: &Ctx) -> Result<EncodeReport, AtvError> {
     ctx.emit_now();
     let plan = archive::plan(&opts.inputs, ctx)?;
     check_output_is_not_an_input(&opts.output, &opts.inputs)?;
+    if !opts.older_format {
+        return run_v5(opts, plan, frame_rate, codec, ctx);
+    }
 
     // The header, and the key if the video is to be encrypted. Deriving the
     // key from a password takes a moment, so it happens before ffmpeg starts.
@@ -269,6 +277,276 @@ fn run(opts: &EncodeOptions, ctx: &Ctx) -> Result<EncodeReport, AtvError> {
         sha256,
         skipped_links: plan.skipped_links,
     })
+}
+
+/// Format 5 (the default): the same steps, with the slot block, the file
+/// list and seekable pieces (spec "ATV format v5").
+fn run_v5(
+    opts: &EncodeOptions,
+    mut plan: Plan,
+    frame_rate: u32,
+    codec: VideoCodec,
+    ctx: &Ctx,
+) -> Result<EncodeReport, AtvError> {
+    archive::order_for_index(&mut plan);
+    let mut header = Header::v5(opts.mode);
+    header.compressed = opts.compress;
+    let locked = lock_video_v5(
+        opts.protection.as_ref(),
+        &opts.recipients,
+        opts.sign_with.is_some(),
+        &mut header,
+    )?;
+    ctx.check_cancel()?;
+    // Duplicates are found by reading every file once before the video is
+    // written (spec "Tar order and duplicates").
+    let hashes = if archive::STORE_DUPLICATES_ONCE {
+        Some(archive::hash_files(&plan, ctx)?)
+    } else {
+        None
+    };
+
+    if let Some(parent) = opts.output.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let layout = Layout::for_mode(opts.resolution, &opts.mode);
+    ctx.set_bytes_total(plan.total_bytes);
+    let tail = plan.entries.len() as u64 * 128
+        + TRAILER_LEN as u64
+        + if opts.sign_with.is_some() {
+            SIGNATURE_LEN as u64
+        } else {
+            0
+        };
+    ctx.set_frames_total(Some(data_frames_for(
+        sealed_len(tar_len(&plan) + tail, locked.key.is_some()) + locked.slot_block.len() as u64,
+        layout,
+        &opts.mode,
+    )));
+
+    let mut partial = PartialOutput::new(&opts.output);
+    let mut encoder = Encoder::spawn(
+        &opts.tools,
+        layout,
+        &opts.mode,
+        frame_rate,
+        codec,
+        &opts.output,
+    )?;
+    partial.arm();
+
+    ctx.set_stage(Stage::WritingFrames);
+    let level = opts.compress.then_some(if opts.smallest {
+        ZSTD_LEVEL_SMALLEST
+    } else {
+        ZSTD_LEVEL
+    });
+    let written = write_video_v5(
+        &plan,
+        hashes.as_deref(),
+        &header,
+        &locked,
+        opts.sign_with.as_ref(),
+        opts.resolution,
+        level,
+        ctx,
+        &mut encoder,
+    );
+    let (sha256, data_frames) = match written {
+        Ok(done) => done,
+        Err(error) => {
+            let error = ctx.resolve(error);
+            if encoder.pipe_broken() && !matches!(error, AtvError::Cancelled) {
+                return Err(encoder.failure());
+            }
+            return Err(error);
+        }
+    };
+    encoder.finish()?;
+    ctx.set_frames_total(Some(data_frames));
+    ctx.emit_now();
+
+    let mut verify_repaired_bytes = 0;
+    if opts.verify {
+        ctx.reset_frames();
+        ctx.reset_repaired();
+        ctx.set_stage(Stage::Verifying);
+        let mut decoder = Decoder::spawn(&opts.tools, &opts.output, None, None)?;
+        let checked = verify(
+            &mut decoder,
+            opts.resolution,
+            &locked.raw,
+            locked.key.as_ref(),
+            &sha256,
+            ctx,
+        );
+        drop(decoder);
+        if let Err(error) = checked {
+            if matches!(error, AtvError::VerifyFailed) && opts.keep_unverified {
+                partial.keep();
+            }
+            return Err(error);
+        }
+        verify_repaired_bytes = ctx.repaired_bytes();
+        ctx.emit_now();
+    }
+
+    let video_bytes = fs::metadata(&opts.output)?.len();
+    partial.keep();
+    let frames = data_frames + HEADER_FRAMES;
+    Ok(EncodeReport {
+        output: opts.output.clone(),
+        resolution: opts.resolution,
+        mode: opts.mode,
+        format_version: header.version,
+        compressed: header.compressed,
+        encrypted: header.encrypted,
+        recipients: header.recipients,
+        signed: header.signed,
+        verified: opts.verify,
+        frame_rate,
+        verify_repaired_bytes,
+        input_bytes: plan.total_bytes,
+        file_count: plan.file_count,
+        frames,
+        seconds: frames as f64 / f64::from(frame_rate),
+        video_bytes,
+        sha256,
+        skipped_links: plan.skipped_links,
+    })
+}
+
+/// A format 5 video's locks: the stream key (when encrypted), the finished
+/// header, and the slot block that follows it.
+pub(crate) struct LockedV5 {
+    pub key: Option<Key>,
+    pub raw: [u8; HEADER_LEN],
+    pub slot_block: Vec<u8>,
+}
+
+/// Format 5: pick the random file key, fill in the header and its key
+/// commitment, then wrap the file key in a slot for each way in, with the
+/// finished header as associated data. A password or key file and people
+/// are still not combined.
+pub(crate) fn lock_video_v5(
+    protection: Option<&Protection>,
+    recipients: &[PublicIdentity],
+    signed: bool,
+    header: &mut Header,
+) -> Result<LockedV5, AtvError> {
+    if protection.is_some() && !recipients.is_empty() {
+        return Err(AtvError::invalid(
+            "lock a video with a password or key file, or for people; not both",
+        ));
+    }
+    if protection.is_none() && recipients.is_empty() {
+        // Not locked. A signature is still allowed: anyone can open the
+        // video and check who signed it (a public post).
+        header.signed = signed;
+        return Ok(LockedV5 {
+            key: None,
+            raw: header.to_bytes(),
+            slot_block: Vec::new(),
+        });
+    }
+    let file_key = crypto::lock_v5(protection, recipients.len(), header)?;
+    header.signed = signed;
+    let raw = header.to_bytes();
+    let slots = match protection {
+        Some(protection) => vec![Slot {
+            kind: slots::TYPE_PASSWORD,
+            body: crypto::seal_password_slot(protection, &file_key, header, &raw)?,
+        }],
+        None => identity::seal_for(recipients, &file_key, &raw)?
+            .chunks(STANZA_LEN)
+            .map(|stanza| Slot {
+                kind: slots::TYPE_PERSON,
+                body: stanza.to_vec(),
+            })
+            .collect(),
+    };
+    Ok(LockedV5 {
+        key: Some(crypto::v5_stream_key(&file_key, header)?),
+        raw,
+        slot_block: slots::build(&slots)?,
+    })
+}
+
+/// Stream a format 5 video into `sink`: two header frames, the slot block,
+/// then the body: the tar as pieces with their seek table, the file list,
+/// the signature when there is a signer, and the trailer. Returns the
+/// SHA-256 of the tar stream and the number of data frames.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_video_v5<S: FrameSink>(
+    plan: &Plan,
+    hashes: Option<&[Option<[u8; 32]>]>,
+    header: &Header,
+    locked: &LockedV5,
+    signer: Option<&Identity>,
+    resolution: Resolution,
+    level: Option<i32>,
+    ctx: &Ctx,
+    sink: &mut S,
+) -> Result<([u8; HASH_LEN], u64), AtvError> {
+    let mut frames = FrameWriter::new(sink, resolution, &header.mode, header.version, ctx);
+    frames.write_header(&locked.raw, resolution)?;
+    // The slots are not secret and are read before the key is known.
+    frames.write_all(&locked.slot_block)?;
+    let mut body = match &locked.key {
+        Some(key) => {
+            let associated = crypto::associated_data(header, &locked.raw, Some(&locked.slot_block));
+            Body::Sealed(Box::new(SealWriter::with_sealing(
+                &mut frames,
+                Sealing::with_associated(key, header, associated)?,
+            )?))
+        }
+        None => Body::Plain(&mut frames),
+    };
+    let pieces = PieceWriter::new(&mut body, level, PIECE_SIZE)?;
+    let (hashing, entries) =
+        archive::write_tar_indexed(plan, hashes, HashingWriter::new(pieces), ctx)?;
+    let (tar_sha256, pieces) = hashing.finish();
+    let (_, pieces, table, z_len) = pieces.finish()?;
+    let index = Index {
+        tar_len: pieces.iter().map(|piece| u64::from(piece.unpacked)).sum(),
+        tar_sha256,
+        piece_size: PIECE_SIZE,
+        table_sha256: seekable::table_hash(&table),
+        entries,
+    };
+    let record = index.to_bytes();
+    let packed = index::pack(&record)?;
+    let index_sha256 = index::record_hash(&record);
+    body.write_all(&packed)?;
+    let signature = match signer {
+        Some(signer) => {
+            let slots_sha256: [u8; 32] = Sha256::digest(&locked.slot_block).into();
+            identity::sign_over(
+                signer,
+                &locked.raw,
+                Signed::Indexed {
+                    slots: &slots_sha256,
+                    index: &index_sha256,
+                },
+                None,
+            )?
+        }
+        None => Vec::new(),
+    };
+    body.write_all(&signature)?;
+    let trailer = Trailer {
+        z_len,
+        index_len: u32::try_from(packed.len())
+            .map_err(|_| AtvError::invalid("too many files for one video"))?,
+        signature_len: signature.len() as u32,
+        index_sha256,
+    };
+    body.write_all(&trailer.to_bytes())?;
+    body.finish()?;
+    let data_frames = frames.finish()?;
+    Ok((tar_sha256, data_frames))
 }
 
 /// The body on its way to the frames: sealed in chunks, or as it is.

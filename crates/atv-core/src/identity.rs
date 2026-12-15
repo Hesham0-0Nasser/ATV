@@ -63,6 +63,9 @@ pub const MAX_RECIPIENTS: usize = 64;
 const SUBKEY_SALT: &[u8] = b"ATV identity v1";
 const WRAP_INFO: &[u8] = b"ATV v1 recipient";
 const SIGNATURE_CONTEXT: &[u8] = b"ATV v1 signature";
+/// Format 5's label and ML-DSA context: the signature covers the slot block
+/// and the file list too (spec 6.6, review point 1).
+const SIGNATURE_CONTEXT_V5: &[u8] = b"ATV v5 signature";
 
 /// Your identity: the secret that opens videos locked for you and signs as you.
 /// Kept in an `.atvid` file (see `identity_file`): plain, locked with a
@@ -423,24 +426,55 @@ pub(crate) fn open_with(
 
 // ------------------------------------------------------------- signatures
 
-/// What is signed: a label, the header, the hash of the files, and the
-/// signer's public keys and name as stored in the block.
+/// What is signed: a label, the header, the digests that tie the rest of the
+/// video to it, and the signer's public keys and name as stored in the block.
+/// Format 4's digest is the hash of the files; format 5's are the hash of the
+/// slot block and the hash of the file list.
 fn signed_message(
+    label: &[u8],
     raw: &[u8; HEADER_LEN],
-    sha256: &[u8; 32],
+    digests: &[u8],
     public: &[u8],
     name_field: &[u8],
 ) -> Vec<u8> {
     let mut message = Vec::with_capacity(
-        SIGNATURE_CONTEXT.len() + 1 + HEADER_BODY_LEN + 32 + public.len() + name_field.len(),
+        label.len() + 1 + HEADER_BODY_LEN + digests.len() + public.len() + name_field.len(),
     );
-    message.extend_from_slice(SIGNATURE_CONTEXT);
+    message.extend_from_slice(label);
     message.push(0);
     message.extend_from_slice(&raw[..HEADER_BODY_LEN]);
-    message.extend_from_slice(sha256);
+    message.extend_from_slice(digests);
     message.extend_from_slice(public);
     message.extend_from_slice(name_field);
     message
+}
+
+/// What a signature is made over: the format's label and its digests.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Signed<'a> {
+    /// Format 4: the hash of the files.
+    Files(&'a [u8; 32]),
+    /// Format 5: the hash of the slot block, then the hash of the file list.
+    Indexed {
+        slots: &'a [u8; 32],
+        index: &'a [u8; 32],
+    },
+}
+
+impl Signed<'_> {
+    fn label(&self) -> &'static [u8] {
+        match self {
+            Signed::Files(_) => SIGNATURE_CONTEXT,
+            Signed::Indexed { .. } => SIGNATURE_CONTEXT_V5,
+        }
+    }
+
+    fn digests(&self) -> Vec<u8> {
+        match self {
+            Signed::Files(sha256) => sha256.to_vec(),
+            Signed::Indexed { slots, index } => [slots.as_slice(), index.as_slice()].concat(),
+        }
+    }
 }
 
 /// The signature block for a video whose header is `raw` and whose files
@@ -450,18 +484,52 @@ pub(crate) fn sign(
     raw: &[u8; HEADER_LEN],
     sha256: &[u8; 32],
 ) -> Result<Vec<u8>, AtvError> {
+    sign_over(identity, raw, Signed::Files(sha256), None)
+}
+
+/// The signature block for any format. Format 4 signs deterministically, as
+/// it always has. Format 5 uses hedged ML-DSA: 32 fresh random bytes mixed
+/// into every signature, as FIPS 204 recommends against fault attacks
+/// (spec 6.6, review low point). `rnd` fixes those bytes for test vectors.
+pub(crate) fn sign_over(
+    identity: &Identity,
+    raw: &[u8; HEADER_LEN],
+    signed: Signed<'_>,
+    rnd: Option<[u8; 32]>,
+) -> Result<Vec<u8>, AtvError> {
     let keys = identity.keys()?;
     let public = identity.public()?;
     let mut name_field = [0u8; NAME_FIELD_LEN];
     name_field[0] = public.name.len() as u8;
     name_field[1..=public.name.len()].copy_from_slice(public.name.as_bytes());
-    let message = signed_message(raw, sha256, public.key.as_slice(), &name_field);
+    let label = signed.label();
+    let message = signed_message(
+        label,
+        raw,
+        &signed.digests(),
+        public.key.as_slice(),
+        &name_field,
+    );
     let ed = keys.ed25519.sign(&message);
-    let dsa = keys
-        .dsa
-        .expanded_key()
-        .sign_deterministic(&message, SIGNATURE_CONTEXT)
-        .map_err(|_| AtvError::Io(io::Error::other("signing failed")))?;
+    let dsa = match signed {
+        Signed::Files(_) => keys
+            .dsa
+            .expanded_key()
+            .sign_deterministic(&message, label)
+            .map_err(|_| AtvError::Io(io::Error::other("signing failed")))?,
+        Signed::Indexed { .. } => {
+            let rnd = match rnd {
+                Some(rnd) => rnd,
+                None => random_bytes::<32>()?,
+            };
+            // FIPS 204 ML-DSA.Sign: the message is 0, the context's length,
+            // the context, then the message itself.
+            let context_len = [0u8, label.len() as u8];
+            keys.dsa
+                .expanded_key()
+                .sign_internal(&[&context_len, label, &message], &ml_dsa::B32::from(rnd))
+        }
+    };
     let mut block = Vec::with_capacity(SIGNATURE_LEN);
     block.extend_from_slice(public.key.as_slice());
     block.extend_from_slice(&name_field);
@@ -476,6 +544,16 @@ pub(crate) fn verify(
     block: &[u8],
     raw: &[u8; HEADER_LEN],
     sha256: &[u8; 32],
+) -> Result<Signer, AtvError> {
+    verify_over(block, raw, Signed::Files(sha256))
+}
+
+/// Check a signature block of any format. `BadSignature` unless both
+/// signatures are valid for this header and these digests.
+pub(crate) fn verify_over(
+    block: &[u8],
+    raw: &[u8; HEADER_LEN],
+    signed: Signed<'_>,
 ) -> Result<Signer, AtvError> {
     if block.len() != SIGNATURE_LEN {
         return Err(AtvError::BadSignature);
@@ -500,7 +578,8 @@ pub(crate) fn verify(
         .ok()
         .and_then(|name| check_name(name).ok())
         .ok_or(AtvError::BadSignature)?;
-    let message = signed_message(raw, sha256, public, name_field);
+    let label = signed.label();
+    let message = signed_message(label, raw, &signed.digests(), public, name_field);
     let ed: [u8; ED25519_SIGNATURE_LEN] = ed.try_into().map_err(|_| AtvError::BadSignature)?;
     let ed_ok = parts
         .ed25519
@@ -510,11 +589,7 @@ pub(crate) fn verify(
         .try_into()
         .ok()
         .and_then(|encoded| ml_dsa::Signature::<MlDsa87>::decode(&encoded))
-        .is_some_and(|signature| {
-            parts
-                .dsa
-                .verify_with_context(&message, SIGNATURE_CONTEXT, &signature)
-        });
+        .is_some_and(|signature| parts.dsa.verify_with_context(&message, label, &signature));
     // Both halves must hold.
     if !(ed_ok && dsa_ok) {
         return Err(AtvError::BadSignature);

@@ -460,9 +460,26 @@ impl Decoder {
         max_frames: Option<u32>,
         scale_to: Option<Resolution>,
     ) -> Result<Self, AtvError> {
+        Self::spawn_from(tools, video, None, max_frames, scale_to)
+    }
+
+    /// Like `spawn`, but start near `start_seconds` into the video (format 5
+    /// single-file restore). The seek goes before `-i`, so ffmpeg jumps to
+    /// the nearest key frame before that time and decodes from there; the
+    /// caller finds its place by the block numbers in the frames.
+    pub(crate) fn spawn_from(
+        tools: &FfmpegTools,
+        video: &Path,
+        start_seconds: Option<f64>,
+        max_frames: Option<u32>,
+        scale_to: Option<Resolution>,
+    ) -> Result<Self, AtvError> {
         let mut command = quiet_command(&tools.ffmpeg);
+        command.args(["-hide_banner", "-loglevel", "error"]);
+        if let Some(start) = start_seconds.filter(|start| *start > 0.0) {
+            command.arg("-ss").arg(format!("{start:.6}"));
+        }
         command
-            .args(["-hide_banner", "-loglevel", "error"])
             .arg("-i")
             .arg(absolute(video))
             .args(["-map", "0:v:0"]);
@@ -539,6 +556,8 @@ pub(crate) struct StreamInfo {
     /// Number of frames. Counted when the container records it, otherwise
     /// estimated from the length; good enough for a progress bar only.
     pub frames: Option<u64>,
+    /// Frames per second, when ffprobe reports it.
+    pub frame_rate: Option<f64>,
     pub file_bytes: u64,
 }
 
@@ -591,6 +610,7 @@ fn parse_probe(json: &[u8], file_bytes: u64) -> Option<StreamInfo> {
         codec: text(stream.get("codec_name")).unwrap_or_default(),
         seconds,
         frames,
+        frame_rate: rate,
         file_bytes,
     })
 }

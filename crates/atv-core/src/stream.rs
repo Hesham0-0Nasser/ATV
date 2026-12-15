@@ -58,6 +58,11 @@ impl<R: Read> HashingReader<R> {
     pub(crate) fn finish(self) -> [u8; HASH_LEN] {
         self.hasher.finalize().into()
     }
+
+    /// The hash of everything read so far, and the inner reader.
+    pub(crate) fn finish_with(self) -> ([u8; HASH_LEN], R) {
+        (self.hasher.finalize().into(), self.inner)
+    }
 }
 
 impl<R: Read> Read for HashingReader<R> {

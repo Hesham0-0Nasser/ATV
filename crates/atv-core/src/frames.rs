@@ -277,6 +277,14 @@ pub(crate) struct FrameReader<'a, 'c, S: FrameSource> {
     finished: bool,
     /// Format versions 2 and 3; `next_index` then counts groups.
     group: Option<GroupReader>,
+    /// Started in the middle of the video (format 5, restoring selected
+    /// files): frames before `next_index` are passed over until it is found.
+    seeking: bool,
+    /// While seeking, a frame from after `next_index` came first: the
+    /// source started too late.
+    late: bool,
+    /// A frame with a readable block number (or group tag) has been read.
+    any_block: bool,
 }
 
 /// The frames of the group being collected (format versions 2 and 3).
@@ -352,6 +360,61 @@ impl<'a, 'c, S: FrameSource> FrameReader<'a, 'c, S> {
         let mut gray = Vec::new();
         let mut scratch = Vec::new();
         let (header, raw) = read_header(source, resolution, &mut gray, &mut scratch)?;
+        let reader = Self::with_header(source, resolution, &header, gray, ctx);
+        Ok((reader, header, raw))
+    }
+
+    /// Read data frames from a source that starts somewhere in the middle of
+    /// the video, at or before unit `unit` (a frame, or in Robust mode a
+    /// group of frames), whose header is already known. Earlier units are
+    /// passed over; [`FrameReader::started_late`] says when the source began
+    /// after `unit`.
+    pub(crate) fn open_at(
+        source: &'a mut S,
+        resolution: Resolution,
+        header: &Header,
+        unit: u32,
+        ctx: &'a Ctx<'c>,
+    ) -> Self {
+        let gray = vec![0u8; Layout::for_header(resolution).gray_len()];
+        let mut reader = Self::with_header(source, resolution, header, gray, ctx);
+        reader.next_index = unit;
+        reader.seeking = true;
+        reader
+    }
+
+    /// True when, while looking for the first unit, a later one came first
+    /// (or, in Robust mode, the unit's first frame was missing).
+    pub(crate) fn started_late(&self) -> bool {
+        self.late
+    }
+
+    /// True when no frame with a readable block number has come yet.
+    pub(crate) fn saw_nothing(&self) -> bool {
+        !self.any_block
+    }
+
+    /// Load the first unit now, so a source that started too late is found
+    /// out before any byte is handed on.
+    pub(crate) fn prime(&mut self) -> io::Result<()> {
+        if self.position == self.end && !self.finished {
+            self.load_next()?;
+        }
+        Ok(())
+    }
+
+    /// Payload bytes that every unit but the last carries.
+    pub(crate) fn unit_payload(&self) -> usize {
+        self.block.len() - BLOCK_HEADER_LEN
+    }
+
+    fn with_header(
+        source: &'a mut S,
+        resolution: Resolution,
+        header: &Header,
+        gray: Vec<u8>,
+        ctx: &'a Ctx<'c>,
+    ) -> Self {
         let layout = Layout::for_mode(resolution, &header.mode);
         let group = match header.mode {
             Mode::Robust { parity, .. } if header.version >= VERSION_2 => Some(GroupReader {
@@ -379,7 +442,7 @@ impl<'a, 'c, S: FrameSource> FrameReader<'a, 'c, S> {
             Some(group) => group.codec.block_len(),
             None => block_len(layout, &header.mode),
         };
-        let reader = FrameReader {
+        FrameReader {
             source,
             ctx,
             layout,
@@ -392,8 +455,10 @@ impl<'a, 'c, S: FrameSource> FrameReader<'a, 'c, S> {
             next_index: 0,
             finished: false,
             group,
-        };
-        Ok((reader, header, raw))
+            seeking: false,
+            late: false,
+            any_block: false,
+        }
     }
 
     fn damaged(&self) -> io::Error {
@@ -443,7 +508,9 @@ impl<'a, 'c, S: FrameSource> FrameReader<'a, 'c, S> {
                 grid::read(&self.gray, self.layout, &mut self.coded);
                 self.coded.clone()
             };
-            let Some(tag) = group.codec.read_tag(&self.coded) else {
+            let tag = group.codec.read_tag(&self.coded);
+            self.any_block |= tag.is_some();
+            let Some(tag) = tag else {
                 // A header frame, or a frame whose tag was too damaged to read.
                 if group.unknown.len() == MAX_UNKNOWN {
                     group.unknown.remove(0);
@@ -451,6 +518,11 @@ impl<'a, 'c, S: FrameSource> FrameReader<'a, 'c, S> {
                 group.unknown.push(kept);
                 continue;
             };
+            if self.seeking && group.last_index.is_none() {
+                // Started mid-video: frames before the first tag are not
+                // the header frames, so their places can't be inferred.
+                group.unknown.clear();
+            }
             let inferred = group.infer(Some(tag.index), expected);
             if group.last_index.is_none_or(|last| tag.index > last) {
                 group.last_index = Some(tag.index);
@@ -470,7 +542,15 @@ impl<'a, 'c, S: FrameSource> FrameReader<'a, 'c, S> {
                     group.pending = Some((position, kept));
                     break;
                 }
+                if self.seeking && group.filled == 0 {
+                    self.late = true;
+                }
                 return Err(self.damaged()); // a whole group is missing
+            }
+            if self.seeking && group.filled == 0 && position != 0 {
+                // Started inside the group: if it can't be repaired without
+                // its first frames, start again further back.
+                self.late = true;
             }
             if group.place(tag.index, expected, kept) {
                 self.ctx
@@ -493,6 +573,7 @@ impl<'a, 'c, S: FrameSource> FrameReader<'a, 'c, S> {
             return Err(self.damaged());
         }
         self.ctx.add_repaired(repaired);
+        self.seeking = false;
         self.position = BLOCK_HEADER_LEN;
         self.end = BLOCK_HEADER_LEN + info.payload_len;
         self.finished = info.last;
@@ -544,8 +625,10 @@ impl<'a, 'c, S: FrameSource> FrameReader<'a, 'c, S> {
                     }
                 }
             };
+            self.any_block |= info.is_some();
             match info {
                 Some(info) if info.index == self.next_index => {
+                    self.seeking = false;
                     self.ctx.add_repaired(repaired);
                     self.position = BLOCK_HEADER_LEN;
                     self.end = BLOCK_HEADER_LEN + info.payload_len;
@@ -558,6 +641,12 @@ impl<'a, 'c, S: FrameSource> FrameReader<'a, 'c, S> {
                 }
                 // The frame we already have, shown again: skip it.
                 Some(info) if info.index.wrapping_add(1) == self.next_index => continue,
+                // Started mid-video: frames before the one we want.
+                Some(info) if self.seeking && info.index < self.next_index => continue,
+                Some(_) if self.seeking => {
+                    self.late = true;
+                    return Err(self.damaged());
+                }
                 // A good frame from further on: the one we need is gone.
                 Some(_) => return Err(self.damaged()),
                 // Unreadable: the second header frame, an extra copy of it, or

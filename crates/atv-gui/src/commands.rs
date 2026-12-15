@@ -1156,6 +1156,7 @@ pub fn start_encode(
         } else {
             atv_core::VideoCodec::H264
         },
+        older_format: false,
         tools,
     };
     let entry = Entry {
@@ -1552,6 +1553,7 @@ pub fn start_decode(
         output_dir: PathBuf::from(&request.output_dir),
         protection,
         identity,
+        only: Vec::new(),
         tools,
     };
     let entry = Entry {

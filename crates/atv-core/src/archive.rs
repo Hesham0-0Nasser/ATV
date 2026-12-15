@@ -11,7 +11,10 @@ use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use sha2::{Digest, Sha256};
+
 use crate::error::AtvError;
+use crate::format::index::{Entry, EntryKind, NOT_A_DUPLICATE};
 use crate::progress::Ctx;
 use crate::types::RestoredFile;
 
@@ -230,12 +233,217 @@ pub(crate) fn write_tar<W: Write>(plan: &Plan, out: W, ctx: &Ctx) -> Result<W, A
                     remaining: entry.size,
                     path: &entry.source,
                     ctx,
+                    hasher: None,
                 };
                 builder.append_data(&mut header, &entry.name, reader)?;
             }
         }
     }
     Ok(builder.into_inner()?)
+}
+
+// ------------------------------------------------------------- format 5
+
+/// Store a file whose content matches an earlier one only once (spec
+/// decision 5). One switch, so the size check can turn it off.
+pub(crate) const STORE_DUPLICATES_ONCE: bool = true;
+
+/// Format 5's tar order (spec "Tar order and duplicates"): folders first, in
+/// the order they were found (a folder always before what it holds), then
+/// files by extension, then name, then path, so similar files land in the
+/// same piece.
+pub(crate) fn order_for_index(plan: &mut Plan) {
+    let (mut folders, mut files): (Vec<PlanEntry>, Vec<PlanEntry>) = plan
+        .entries
+        .drain(..)
+        .partition(|entry| entry.kind == Kind::Dir);
+    let key = |entry: &PlanEntry| {
+        let name = entry
+            .name
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let extension = entry
+            .name
+            .extension()
+            .map(|extension| extension.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        (extension, name, index_path(&entry.name))
+    };
+    files.sort_by_cached_key(key);
+    folders.append(&mut files);
+    plan.entries = folders;
+}
+
+/// A path as the file list writes it: its parts joined with `/`.
+pub(crate) fn index_path(name: &Path) -> String {
+    name.components()
+        .map(|part| part.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Read every file once to hash it, so duplicates are known before the tar
+/// is written. Folders get `None`.
+pub(crate) fn hash_files(plan: &Plan, ctx: &Ctx) -> Result<Vec<Option<[u8; 32]>>, AtvError> {
+    let mut buffer = vec![0u8; COPY_BUFFER];
+    let mut hashes = Vec::with_capacity(plan.entries.len());
+    for entry in &plan.entries {
+        if entry.kind == Kind::Dir {
+            hashes.push(None);
+            continue;
+        }
+        let mut file =
+            File::open(&entry.source).map_err(|error| unreadable(&entry.source, &error))?;
+        let mut hasher = Sha256::new();
+        loop {
+            ctx.check_cancel()?;
+            let count = file.read(&mut buffer)?;
+            if count == 0 {
+                break;
+            }
+            hasher.update(&buffer[..count]);
+        }
+        hashes.push(Some(hasher.finalize().into()));
+    }
+    Ok(hashes)
+}
+
+/// Counts what passes through to `inner`.
+struct Counting<W: Write> {
+    inner: W,
+    count: u64,
+}
+
+impl<W: Write> Write for Counting<W> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let written = self.inner.write(data)?;
+        self.count += written as u64;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn padded(size: u64) -> u64 {
+    size.div_ceil(512).saturating_mul(512)
+}
+
+/// Write the planned entries as a tar stream, as [`write_tar`] does, and
+/// note where each one lands for the file list. With `hashes` (from
+/// [`hash_files`]), a file whose content matches an earlier one is stored
+/// as a hard-link entry pointing at it; a file whose content differs from
+/// its hash changed while being read and stops the job.
+pub(crate) fn write_tar_indexed<W: Write>(
+    plan: &Plan,
+    hashes: Option<&[Option<[u8; 32]>]>,
+    out: W,
+    ctx: &Ctx,
+) -> Result<(W, Vec<Entry>), AtvError> {
+    let mut builder = tar::Builder::new(Counting {
+        inner: out,
+        count: 0,
+    });
+    let mut entries: Vec<Entry> = Vec::with_capacity(plan.entries.len());
+    let mut seen: std::collections::HashMap<(u64, [u8; 32]), usize> =
+        std::collections::HashMap::new();
+    for (at, planned) in plan.entries.iter().enumerate() {
+        ctx.check_cancel()?;
+        let before = builder.get_ref().count;
+        let mut header = tar::Header::new_gnu();
+        header.set_mtime(planned.mtime);
+        header.set_mode(planned.mode);
+        header.set_uid(0);
+        header.set_gid(0);
+        let path = index_path(&planned.name);
+        let modified = i64::try_from(planned.mtime).unwrap_or(i64::MAX);
+        match planned.kind {
+            Kind::Dir => {
+                header.set_entry_type(tar::EntryType::dir());
+                header.set_size(0);
+                builder.append_data(&mut header, &planned.name, io::empty())?;
+                entries.push(Entry {
+                    kind: EntryKind::Folder,
+                    path,
+                    size: 0,
+                    modified,
+                    header_offset: before,
+                    data_offset: builder.get_ref().count,
+                    sha256: [0; 32],
+                    duplicate_of: NOT_A_DUPLICATE,
+                });
+            }
+            Kind::File => {
+                let known = hashes.and_then(|hashes| hashes.get(at).copied().flatten());
+                let original = known
+                    .filter(|_| planned.size > 0)
+                    .and_then(|sha| seen.get(&(planned.size, sha)).copied());
+                if let (Some(original), Some(sha256)) = (original, known) {
+                    header.set_entry_type(tar::EntryType::hard_link());
+                    header.set_size(0);
+                    builder.append_link(
+                        &mut header,
+                        &planned.name,
+                        &plan.entries[original].name,
+                    )?;
+                    let first = &entries[original];
+                    entries.push(Entry {
+                        kind: EntryKind::Duplicate,
+                        path,
+                        size: planned.size,
+                        modified,
+                        header_offset: before,
+                        data_offset: first.data_offset,
+                        sha256,
+                        duplicate_of: original as u32,
+                    });
+                    ctx.add_bytes(planned.size);
+                    continue;
+                }
+                let file = File::open(&planned.source)
+                    .map_err(|error| unreadable(&planned.source, &error))?;
+                header.set_entry_type(tar::EntryType::file());
+                header.set_size(planned.size);
+                let mut reader = SourceReader {
+                    file,
+                    remaining: planned.size,
+                    path: &planned.source,
+                    ctx,
+                    hasher: Some(Sha256::new()),
+                };
+                builder.append_data(&mut header, &planned.name, &mut reader)?;
+                let sha256: [u8; 32] = reader
+                    .hasher
+                    .take()
+                    .map(|hasher| hasher.finalize().into())
+                    .unwrap_or_default();
+                if known.is_some_and(|known| known != sha256) {
+                    return Err(AtvError::invalid(format!(
+                        "{} changed while it was being read",
+                        planned.source.display()
+                    )));
+                }
+                let after = builder.get_ref().count;
+                if STORE_DUPLICATES_ONCE && known.is_some() && planned.size > 0 {
+                    seen.entry((planned.size, sha256)).or_insert(entries.len());
+                }
+                entries.push(Entry {
+                    kind: EntryKind::File,
+                    path,
+                    size: planned.size,
+                    modified,
+                    header_offset: before,
+                    data_offset: after - padded(planned.size),
+                    sha256,
+                    duplicate_of: NOT_A_DUPLICATE,
+                });
+            }
+        }
+    }
+    let counting = builder.into_inner()?;
+    Ok((counting.inner, entries))
 }
 
 /// Reads exactly the number of bytes the tar header promised, counting
@@ -245,6 +453,8 @@ struct SourceReader<'a, 'c> {
     remaining: u64,
     path: &'a Path,
     ctx: &'a Ctx<'c>,
+    /// Format 5: the content's SHA-256 for the file list.
+    hasher: Option<Sha256>,
 }
 
 impl Read for SourceReader<'_, '_> {
@@ -267,6 +477,9 @@ impl Read for SourceReader<'_, '_> {
         }
         self.remaining -= count as u64;
         self.ctx.add_bytes(count as u64);
+        if let Some(hasher) = self.hasher.as_mut() {
+            hasher.update(&buffer[..count]);
+        }
         Ok(count)
     }
 }
@@ -286,8 +499,23 @@ pub(crate) struct Extracted {
 /// Safety rules: an entry with an absolute path or a `..` part is refused, a
 /// link that points outside `dest` is refused, no link is ever created, and
 /// no existing file is ever replaced.
+#[cfg(test)]
 pub(crate) fn extract<R: Read>(reader: R, dest: &Path, ctx: &Ctx) -> Result<Extracted, AtvError> {
+    extract_with(reader, dest, false, ctx)
+}
+
+/// [`extract`], and with `copy_hard_links` (format 5, where a file stored
+/// once stands for its duplicates) a hard-link entry that points at a file
+/// restored earlier from this same archive becomes a normal copy of it. A
+/// link is still never created.
+pub(crate) fn extract_with<R: Read>(
+    reader: R,
+    dest: &Path,
+    copy_hard_links: bool,
+    ctx: &Ctx,
+) -> Result<Extracted, AtvError> {
     let mut extracted = Extracted::default();
+    let mut restored: HashSet<PathBuf> = HashSet::new();
     let mut buffer = vec![0u8; COPY_BUFFER];
     let mut archive = tar::Archive::new(reader);
     // The archive not parsing means the data is not what ATV wrote. An
@@ -324,6 +552,36 @@ pub(crate) fn extract<R: Read>(reader: R, dest: &Path, ctx: &Ctx) -> Result<Extr
             }
             restore_metadata(&file, entry.header());
             extracted.total_bytes = extracted.total_bytes.saturating_add(size);
+            restored.insert(relative.clone());
+            extracted.files.push(RestoredFile {
+                path: relative,
+                size,
+            });
+        } else if copy_hard_links && kind.is_hard_link() {
+            let link_target = entry
+                .link_name()
+                .map_err(corrupt)?
+                .ok_or_else(|| ctx.fail(AtvError::Corrupt))?;
+            check_link(&raw_path, &relative, &link_target, true)?;
+            let original = safe_relative(&link_target)?;
+            if !restored.contains(&original) {
+                // ATV only links back to a file it already wrote.
+                return Err(AtvError::Corrupt);
+            }
+            let target = dest.join(&relative);
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let mut source = File::open(dest.join(&original))?;
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&target)?;
+            let size = io::copy(&mut source, &mut file)?;
+            ctx.add_bytes(size);
+            restore_metadata(&file, entry.header());
+            extracted.total_bytes = extracted.total_bytes.saturating_add(size);
+            restored.insert(relative.clone());
             extracted.files.push(RestoredFile {
                 path: relative,
                 size,

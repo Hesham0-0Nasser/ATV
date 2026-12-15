@@ -60,6 +60,7 @@ pub fn encode_options(
         keep_unverified: false,
         frame_rate: None,
         video_codec: atv_core::VideoCodec::H264,
+        older_format: false,
         tools: tools.clone(),
     }
 }
@@ -75,6 +76,7 @@ pub fn decode_options(
         output_dir: output_dir.to_path_buf(),
         protection: protection.cloned(),
         identity: None,
+        only: Vec::new(),
         tools: tools.clone(),
     }
 }
