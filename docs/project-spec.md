@@ -303,6 +303,50 @@ Payload per frame (block per group ÷ 15):
 
 So the WhatsApp setting (1080p 8 × 8, strong) needs 15% fewer frames than in version 2, and the YouTube setting (4K 4 × 4, standard) 3% fewer.
 
+### 5.4c Format version 5: a list of files, restoring some of them, and a stronger signature (15 Dec 2026)
+
+The maintainer asked to "build format v5" with the index idea (15 Dec 2026). The design is the Claude Doc "ATV format v5: spec"; he left its five open choices to the recommended picks, which are used here: the file list sits at the **end** of the body; **every new video is version 5**, with an "older format" setting for people on older builds; pieces are **4 MiB**; there is **no "smallest, no file list" mode**; files with the **same content are stored once**. Versions 1 to 4 are still read and still written with `--older-format` (CLI) / `EncodeOptions.older_format`. Version 5 keeps each mode's frame rules (version 3 LDPC groups for Robust, version 1 for Lossless).
+
+**Header.** Byte 9 is the number of slots (0 to 64), bytes 59-90 the **key commitment** (below), flags bit 6 says "version 5 body with a file list". Bit 4 (people) and bit 5 (signed) keep their meaning. The checks: version 5 exactly when bit 6 is set; slots exactly when encrypted; the commitment is zero when not encrypted.
+
+**Slot block.** After the two header frames, before the sealed body, unencrypted: `"ATVS"`, slot count, 3 zero bytes, then each slot as type (1 person, 2 password and/or key file; 3 time lock and 4 share are reserved), group (0), body length (u16 LE) and body. A person slot is the version 4 stanza (6.5) unchanged; a password slot is the file key sealed (32 + 16 bytes) under a key from the password and/or key file (label `"ATV v5 password slot"`). Every slot wraps the **same random file key**. The stream key is `HKDF-SHA256(salt = header salt, ikm = file key, info = "ATV v5 stream key")`.
+
+**Key commitment.** `HKDF-SHA256(salt = header salt, ikm = file key, info = "ATV v5 key commitment" ‖ nonce prefix)`, 32 bytes in the header. A slot that opens to a key with another commitment is refused (`Corrupt`), so two slots cannot hand two people two different videos.
+
+**Body associated data.** Every sealed chunk is bound to header bytes 0-123 **and the SHA-256 of the slot block**, so slots cannot be added, removed or swapped even on an unsigned video. Unencrypted videos have an empty slot block.
+
+**Body layout** (all inside the encryption when there is any):
+
+```
+Z (the tar in pieces + seek table) ‖ file list (zstd) ‖ signature (8,979 bytes, if signed) ‖ trailer (64 bytes)
+```
+
+- **Pieces.** The tar is cut into 4 MiB pieces, each its own zstd frame (or stored raw when compression is off), followed by the standard zstd seekable-format seek table in a skippable frame (magic `0x184D2A5E`, footer magic `0x8F92EAB1`). Any piece can be read alone.
+- **File list.** `"ATVIDX1"`, entry count (u32), tar length (u64), SHA-256 of the tar, piece size (u32), SHA-256 of the seek table, then per entry: kind (0 file, 1 folder, 2 duplicate), path length (u16) and path, size, modified time (i64 seconds), tar header offset, content offset, SHA-256 of the content, and for a duplicate the entry it repeats (u32, else `0xFFFFFFFF`). All little-endian. A duplicate has no content of its own in the tar; its content offset points at the original's. Strict parsing: at most 10 million entries, 256 MiB, 4,096-byte paths, plain relative paths only, offsets inside the tar and in order.
+- **Trailer.** `"ATV5TAIL"`, length of Z (u64), of the file list (u32), of the signature (u32), SHA-256 of the file list record, 8 zero bytes.
+
+**Signature (version 5).** The same 8,979-byte block as 6.5, but the signed message is `"ATV v5 signature" ‖ 0x00 ‖ header bytes 0-123 ‖ SHA-256(slot block) ‖ SHA-256(file list record) ‖ public identity ‖ name field`, with ML-DSA context `"ATV v5 signature"`. So it covers **who it was locked for** (the forwarding gap in the 14 Dec review: a version 4 signature did not cover the recipient stanzas) and, through the file list, every file's SHA-256 and the whole tar's SHA-256.
+
+**Signed public posts (for social v1).** Version 5 allows a video that is **signed but not locked**. Its signature sits unencrypted at the end of the body, so anyone can check it without opening the video: `atv list` (core `list`) reads the header, the slot block and the last part of the video only, verifies both signatures over the header, the empty slot block and the file list, and names the signer. Every file's content is then checked against its SHA-256 in the signed list when it is restored, in full or with `--only`. Version 4 still refuses a signature without a lock.
+
+**Restoring some files.** The sealed stream (slot block ‖ sealed body) is cut into units: one frame (Lossless) or one group of 15 frames (Robust), so unit *u* starts at video frame *u* × frames-per-unit + 2. To read a byte range, ATV works out its units and has ffmpeg start there (`-ss` before `-i`), with a margin before it for keyframes; if decoding starts after the wanted unit, or shows no ATV block, it retries from earlier, finally from the start. The end of the video is found from the frame count, stepping back on a short read. Then: trailer, file list and seek table in three reads; the chosen files' pieces in runs (gaps of up to 4 pieces are read through rather than seeking again); each file's SHA-256 is checked against the list (`IntegrityFailed` otherwise). This works on re-encoded and resized copies, since it is the normal reader, just started later.
+
+**Choosing files** (`DecodeOptions.only`): an exact path, a folder (with everything under it), a bare name matched anywhere (file or folder), or a pattern with `*` and `?` on the name or path. Every pattern must match something (`InvalidInput` names the one that did not). Restored files are created new, never replacing a file. Version 1-4 videos have no list and are restored whole ("This video was made before ATV kept a list of files").
+
+**Size check** (15 Dec 2026, video bytes, version 5 with 4 MiB pieces against version 4):
+
+| Input | Default compression | Smallest video |
+|---|---|---|
+| Source code tree, 1.2 MB, many small files | +2.3% (about 60 bytes of list per file) | +1.4% |
+| Text, 44 MB | +0.1% | +4.2% (16 MiB pieces: +1.2%) |
+| Mixed, 50 MB | +0.1% | +2.2% (16 MiB pieces: +0.6%) |
+
+4 MiB is kept: at the default level the cost is about 0.1%; "Smallest video" loses 2-4% because zstd 19 cannot look across pieces. 16 MiB pieces would halve that loss but make restoring one small file read up to 16 MiB more. So no "no file list" mode was added.
+
+**Speed seen** (real ffmpeg, 15 Dec 2026): a 31.7 MB signed public Lossless video lists in 1.2 s (signer checked) and restores one text file in 1.3 s. A 9 MB Robust H.264 video with a password lists in 1.6 s; one small file 2.3 s; a 3 MB file 6.0 s against 8.9 s for the whole video; on a copy re-encoded to 720p (libx264 crf 18) one small file came back in 5.5 s.
+
+**Core API.** `list(&ListOptions, on_event, cancel) -> FileList { entries: Vec<ListedEntry { path, kind, size, modified, duplicate_of, sha256 }>, files, total_bytes, signer }`; `DecodeOptions.only: Vec<String>`; `EncodeOptions.older_format: bool`; a video has a file list when `VideoInfo.format_version` is 5.
+
 ### 5.5 Reading pixels back
 
 - Ask ffmpeg for 8-bit grey frames and threshold them in Rust. Do not ask ffmpeg for `monob` output; that conversion may dither.
@@ -802,6 +846,10 @@ atv keygen <path.atvkey>
 atv identity new <path.atvid> --name <name> [--passphrase] | passphrase <path.atvid> [--remove] | export <path.atvid> <out.atvpub> | show <file>
 atv encode … --to <person.atvpub>… [--sign me.atvid]      (lock for people, section 6.5)
 atv decode … --identity me.atvid
+atv list <video> [--password-stdin] [--key-file k.atvkey] [--identity me.atvid]   (format 5, section 5.4c)
+atv decode … --only <path or pattern> [--only …]       (restore some files)
+atv encode … --older-format                              (write version 1-4, for older builds)
+atv encode … --no-encrypt --sign me.atvid               (a signed public video)
 atv measure <original> <copy>
 ```
 
@@ -818,6 +866,8 @@ How `encode` decides what to lock with:
 - With no terminal and none of the flags, `encode` stops and explains, rather than writing an unencrypted video by surprise.
 
 `decode` reads the header first and asks only for what the video needs.
+
+`list` prints every file and folder with its size, marks files stored once ("same as …, stored once"), the totals and the signer, reading only the start and end of the video. `decode --only` restores just the matching files (5.4c) and says that each matched its SHA-256 in the video's list.
 
 `--smallest` turns on "Smallest video" (zstd 19, section 4.1).
 
@@ -876,6 +926,7 @@ Integration tests (skipped with a clear message when ffmpeg is not installed):
 - Robust round trip, then again after re-encoding the video with `libx264 -crf 28`.
 - Cancelling mid-encode leaves no partial output file.
 - A non-ATV video gives `NotAtvVideo`.
+- Format 5: listing reads only the ends of a video; one file, folders, duplicates, bare names and patterns restore alone; a missing pattern is an error; a seek that starts late retries; a locked Robust signed video lists for its recipient; a signed public video's signer is checked with no secret; version 4 videos say they have no list; the signature covers the slots and the file list; a file key that does not match the commitment is refused; a cut video is `Truncated`.
 
 ## 13. Out of scope for v1
 

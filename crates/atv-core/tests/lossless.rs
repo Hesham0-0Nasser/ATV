@@ -11,8 +11,8 @@ use std::process::{Command, Stdio};
 
 use atv_core::{AtvError, CancelToken, Event, FfmpegTools, Mode, Resolution, Stage};
 use common::{
-    BOTH, FRAME_1080, decode, decode_options, encode, encode_options, items_in, noise, snapshot,
-    tools,
+    BOTH, FRAME_1080, decode, decode_options, encode, encode_options, items_in, noise, run_encode,
+    snapshot, tools,
 };
 
 /// Encode `inputs` (all inside `source_root`), decode, and require the result
@@ -145,23 +145,30 @@ fn a_file_spanning_many_frames_round_trips() {
 #[test]
 fn data_ending_exactly_on_a_frame_boundary_round_trips() {
     let Some(tools) = tools() else { return };
-    // tar adds a 512-byte header, pads to 512 and ends with 1024 zero bytes;
-    // the body adds a 32-byte hash. Fourteen frames is the smallest count a
-    // single file can fill exactly, because of the padding to 512.
+    // Format 4, whose layout is simple to fill exactly: tar adds a 512-byte
+    // header, pads to 512 and ends with 1024 zero bytes; the body adds a
+    // 32-byte hash. Fourteen frames is the smallest count a single file can
+    // fill exactly, because of the padding to 512.
     let size = 14 * FRAME_1080 - 512 - 1024 - 32;
     assert_eq!(size % 512, 0);
     let source = tempfile::tempdir().unwrap();
     fs::write(source.path().join("exact.bin"), noise(size, 7)).unwrap();
     let work = tempfile::tempdir().unwrap();
     let video = work.path().join("exact.mkv");
-    let report = encode(
+    let mut options = encode_options(
         &tools,
         &[source.path().join("exact.bin")],
         &video,
         Resolution::P1080,
-    )
-    .unwrap();
+    );
+    options.older_format = true;
+    let report = run_encode(&options).unwrap();
+    assert_eq!(report.format_version, 1);
     assert_eq!(report.frames, 14 + 2, "no extra empty frame");
+    let restored = work.path().join("restored");
+    let decoded = decode(&tools, &video, &restored).unwrap();
+    assert_eq!(decoded.sha256, report.sha256);
+    assert_eq!(snapshot(&restored), snapshot(source.path()));
     assert_round_trip(&tools, source.path(), Resolution::P1080);
 }
 

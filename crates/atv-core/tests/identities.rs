@@ -64,7 +64,7 @@ fn a_lossless_video_locked_for_people_and_signed_round_trips() {
     let report = run_encode(&options).unwrap();
     assert!(report.verified && report.encrypted && report.signed);
     assert_eq!(report.recipients, 1);
-    assert_eq!(report.format_version, 4);
+    assert_eq!(report.format_version, 5);
 
     // The header says what is needed, and nothing about who.
     let info = atv_core::probe(&video, &tools).unwrap();
@@ -128,7 +128,7 @@ fn a_video_can_be_locked_for_several_people_and_for_the_sender() {
 }
 
 #[test]
-fn people_and_a_password_cannot_be_mixed_and_a_signature_needs_a_lock() {
+fn people_and_a_password_cannot_be_mixed_and_an_unlocked_signature_needs_format_5() {
     let Some(tools) = tools() else { return };
     let source = tempfile::tempdir().unwrap();
     sample_tree(source.path());
@@ -149,13 +149,35 @@ fn people_and_a_password_cannot_be_mixed_and_a_signature_needs_a_lock() {
         Err(AtvError::InvalidInput { .. })
     ));
 
+    // Format 4 keeps a signature inside the encryption, so it needs a lock.
     let mut options = encode_options(&tools, &inputs, &video, Resolution::P1080);
-    options.sign_with = Some(alice);
+    options.sign_with = Some(alice.clone());
+    options.older_format = true;
     assert!(matches!(
         run_encode(&options),
         Err(AtvError::InvalidInput { .. })
     ));
     assert!(!video.exists(), "a refused job leaves no file");
+
+    // Format 5 allows it: a public post that anyone can open and check.
+    options.older_format = false;
+    let report = run_encode(&options).unwrap();
+    assert!(report.signed && !report.encrypted);
+    let list = atv_core::list(
+        &atv_core::ListOptions {
+            video: video.clone(),
+            protection: None,
+            identity: None,
+            tools: tools.clone(),
+        },
+        &mut |_| {},
+        &atv_core::CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(
+        list.signer.unwrap().fingerprint,
+        alice.public().unwrap().fingerprint()
+    );
 }
 
 #[test]
@@ -221,7 +243,7 @@ fn a_robust_video_for_people_survives_recompression() {
     options.sign_with = Some(alice);
     options.verify = true;
     let report = run_encode(&options).unwrap();
-    assert_eq!(report.format_version, 4);
+    assert_eq!(report.format_version, 5);
 
     let squeezed = work.path().join("squeezed.mp4");
     reencode(&tools, &video, &squeezed);
