@@ -46,6 +46,41 @@ What this shows:
 - **The frame read can be later than the callback says.** Under load the frame read was up to 2 frames after the one `mediaTime` names, so frames must be placed by their tag (live tags will carry segment and group numbers), not by time.
 - **Speed needs the graphics chip.** On the software renderer, 60 fps is out of reach and 30 fps loses a few frames. To measure again with Chrome using the GPU (`chrome://gpu` should not say "Basic Render Driver").
 
-## YouTube results
+## YouTube results (16 Dec 2026)
 
-Not measured yet. Needs: the two test videos uploaded as unlisted, the extension loaded, and Chrome using the graphics chip. Questions to answer: are YouTube's frames readable from the page; is 60 fps usable (the High tier); does a 1080p 4 x 4 video survive YouTube's 720p.
+The owner uploaded L30 and L60 as unlisted videos. Chrome 159 on the development laptop, now using the Intel UHD graphics (WebGPU available); the extension read YouTube's own player with WebGPU. YouTube had made H.264 and AV1 copies at 360p to 1080p (VP9 only at 360p so far).
+
+**In the YouTube page (extension):**
+
+| Video | Stream YouTube played | Wrong bits | Tags read | Frames read | Read time (main thread) |
+|---|---|---|---|---|---|
+| L30 | 1080p30 AV1 (itag 399) | **0** | 100% | 878 of 887; 1 dropped; 2 groups short, worst by 6 (at the start) | 5.1 ms (0.35 ms) |
+| L60 | 1080p60 H.264 (itag 299) | **0** | 100% | 886 of 887; none lost | 4.8 ms (0.27 ms) |
+| L30 | 480p30 AV1 (itag 397), YouTube's own choice for the small player | 4.3% average, 5.1% worst | 8% | 885 | 4.4 ms |
+| L60 | 480p AV1 (after a failed switch to 720p60) | 4.4% average | 3% | 31: the player stalled | |
+
+Switching YouTube's player to 720p failed in this browser ("An error occurred", for both videos, and the player then fell back to 480p), so 720p could not be measured inside the page. Instead YouTube's 720p copies were downloaded with yt-dlp and played on the local test page with the same reader:
+
+| YouTube copy | Native `atv measure` (Lanczos to 1080p): average / worst | Browser reader (direct sampling): average / worst | Tags read | Native restore |
+|---|---|---|---|---|
+| L30 720p30 AV1 (398) | 0.0028% / 0.0147% | 0.0023% / 0.0108% | 100% | yes (2,722 bytes repaired) |
+| L30 720p30 H.264 (136) | 0.034% / 0.140% | 0.018% / 0.046% | 99% | |
+| L60 720p60 AV1 (398) | 0.0030% / 0.0116% | 0.0024% / 0.0116% | 99.8% | |
+| L60 720p60 H.264 (298) | 0.034% / 0.134% | not run | | yes (33,376 bytes repaired) |
+| L30 480p AV1 (397) | 3.90% / 4.63% (855 of 885 frames past repair) | | | **no** |
+
+Lost frames on the local page: the player itself dropped 0-6 frames per run, but the reader's callback was skipped for 7-26 frames per run (L60 720p60 AV1, second run: 860 of 887 read, 23 of 59 groups short, the worst by 4). The first run after opening a page was much worse (up to 752 of 887 missed at 720p60), probably GPU warm-up. In the spike the bit counting and statistics run on the page's main thread after every frame; the real reader moves that work to a worker (step 2).
+
+## Answers to the spike's questions
+
+1. **Are YouTube's frames readable from the page?** Yes. YouTube's video element gives its frames to WebGPU without any cross-origin block, and at 1080p (AV1 and H.264) every bit and every tag came through, at about 5 ms of GPU time and under 1 ms of main-thread time per frame on the Intel UHD graphics.
+2. **Is 60 fps usable?** At 1080p60: 0 wrong bits and no lost frames. YouTube's 720p60 copies are as clean as the 720p30 ones (0.003% AV1, 0.03% H.264). So the High tier looks possible, on this laptop.
+3. **Does 1080p 4 x 4 survive YouTube's 720p?** Yes: at most 0.14% wrong bits in any frame, far inside what strong LDPC repairs, and the copies restore natively. **480p does not** (about 4% wrong, unrecoverable).
+
+Findings for the design:
+
+- **The quality prompt is essential, and early.** YouTube chose 480p by itself for a normal-size player, and 480p is unreadable. The extension must detect a stream below 720p at once and ask for 1080p; asking for 720p is not enough on its own, as switching to 720p failed here.
+- **Frames must be placed by their tag.** The frame read was up to 2 frames after the one the callback's time names.
+- **Callbacks get skipped when the page is busy**, even when the player drops nothing. Keep the main thread to the GPU dispatch only, and rely on the per-segment parity group; a 4-frame gap in one group was seen.
+
+Not measured yet: other computers (a dedicated GPU, a weaker laptop), Firefox and Edge, YouTube's VP9 copies (not made yet when tested), long videos, and 720p inside the YouTube page.

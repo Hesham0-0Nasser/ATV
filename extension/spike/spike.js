@@ -294,4 +294,33 @@
   }
 
   globalThis.__atvSpike = { state, summary, start, stop, reset, loadReference, exportJson };
+
+  // Test hook: the page (or a test driver in the page) can send
+  // {atvSpike: id, cmd, ...} with postMessage and gets {atvSpikeReply: id,
+  // result}. Commands: start, stop, reset, summary, set {layout, fps,
+  // prefer}, ref {name} (loads refs/<name> bundled with the unpacked
+  // extension; reference files are not in the repository).
+  window.addEventListener("message", async (event) => {
+    const msg = event.data;
+    if (event.source !== window || !msg || msg.atvSpike === undefined) return;
+    let result;
+    try {
+      if (msg.cmd === "start") await start();
+      else if (msg.cmd === "stop") stop();
+      else if (msg.cmd === "reset") reset();
+      else if (msg.cmd === "set") {
+        if (msg.layout) { state.layoutName = msg.layout; setSelect("layout", msg.layout); }
+        if (msg.fps) { state.fps = msg.fps; setSelect("fps", msg.fps); }
+        if (msg.prefer) { state.prefer = msg.prefer; setSelect("prefer", msg.prefer); }
+      } else if (msg.cmd === "ref") {
+        const name = String(msg.name).replace(/[^A-Za-z0-9._-]/g, "");
+        const response = await fetch(chrome.runtime.getURL(`refs/${name}`));
+        loadReference(await response.arrayBuffer(), name);
+      }
+      result = { ok: true, summary: summary(), reference: state.reference && state.reference.name };
+    } catch (error) {
+      result = { ok: false, error: String(error && error.message) };
+    }
+    window.postMessage({ atvSpikeReply: msg.atvSpike, result }, location.origin);
+  });
 })();
