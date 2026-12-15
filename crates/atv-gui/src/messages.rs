@@ -157,6 +157,27 @@ pub fn explain(error: &AtvError) -> ErrorView {
             "Use a longer phrase, such as three or four unrelated words, or add a key file.",
             String::new(),
         ),
+        AtvError::TimeLocked { opens_at } => view(
+            "time_locked",
+            "This video is a time capsule",
+            &format!(
+                "It opens on {}. Until then nobody can open it, not even the person who made it.",
+                local_time(*opens_at)
+            ),
+            String::new(),
+        ),
+        AtvError::BeaconUnavailable { detail, .. } => view(
+            "beacon",
+            "The time capsule could not be opened yet",
+            "Its date has passed, but ATV needs the internet once to fetch the drand beacon that opens it. Check your connection and try again.",
+            detail.clone(),
+        ),
+        AtvError::BadBeacon => view(
+            "bad_beacon",
+            "That beacon does not open this time capsule",
+            "The beacon signature given is for another time, or was copied wrong. Nothing was restored.",
+            String::new(),
+        ),
         AtvError::KeyRequired { .. } => view(
             "key_required",
             "This video is locked",
@@ -193,6 +214,15 @@ pub fn explain(error: &AtvError) -> ErrorView {
             "Nothing was left behind.",
             String::new(),
         ),
+    }
+}
+
+/// Unix seconds as a date and time on this computer's clock: `1 June 2027 at 14:30`.
+pub fn local_time(time: i64) -> String {
+    use chrono::{Local, TimeZone};
+    match Local.timestamp_opt(time, 0).single() {
+        Some(local) => local.format("%-d %B %Y at %H:%M").to_string(),
+        None => format!("{time} (Unix time)"),
     }
 }
 
@@ -334,6 +364,20 @@ mod tests {
             "Data frame 1,234 could not be read"
         );
         assert_eq!(explain(&AtvError::WrongKey).code, "wrong_key");
+        let locked = explain(&AtvError::TimeLocked {
+            opens_at: 1_811_853_000,
+        });
+        assert_eq!(locked.code, "time_locked");
+        assert!(locked.text.contains("2027"), "{}", locked.text);
+        assert_eq!(explain(&AtvError::BadBeacon).code, "bad_beacon");
+        assert_eq!(
+            explain(&AtvError::BeaconUnavailable {
+                opens_at: 0,
+                detail: "offline".to_string()
+            })
+            .detail,
+            "offline"
+        );
         assert_eq!(
             ffmpeg_problem(&AtvError::FfmpegNotFound {
                 detail: "ffmpeg was not found".into()

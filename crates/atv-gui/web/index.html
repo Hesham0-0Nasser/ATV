@@ -227,7 +227,7 @@
                   <button class="switch" role="switch" aria-labelledby="lbl-enc" data-switch="encrypt"></button>
                 </div>
                 <div id="protection" style="display:flex; flex-direction:column">
-                  <div class="row" style="padding:0 0 12px"><span class="label" id="lbl-lockkind">Lock with</span>
+                  <div class="row" style="padding:0 0 12px" id="lock-kind-row"><span class="label" id="lbl-lockkind">Lock with</span>
                     <div class="seg wide" role="radiogroup" aria-labelledby="lbl-lockkind" data-seg="lock-kind"><button role="radio" data-value="secret">Password</button><button role="radio" data-value="people">People</button></div>
                   </div>
                   <div id="lock-secret" style="display:flex; flex-direction:column">
@@ -276,6 +276,20 @@
                   <div class="hint" id="no-identity-hint" style="padding:4px 0 2px">To sign videos, or to open ones sent to you, create your identity in Settings.</div>
                 </div>
                 <div class="note" style="margin-top:12px"><span data-icon="info" data-size="14"></span><span id="protection-note">Without the password or key file, the files cannot be recovered.</span></div>
+              </div>
+              <div class="card pad" style="padding-bottom:14px" id="capsule-card">
+                <div class="row" style="padding:12px 0">
+                  <div class="label" style="display:flex; flex-direction:column; gap:1px"><div style="font-weight:600" id="lbl-capsule">Time capsule</div><div class="caption-text">Nobody can open it before the date, not even you</div></div>
+                  <button class="switch" role="switch" aria-labelledby="lbl-capsule" data-switch="capsule"></button>
+                </div>
+                <div id="capsule-body" style="display:flex; flex-direction:column; gap:10px" hidden>
+                  <div class="row" style="gap:8px"><span class="label" id="lbl-capsule-when">Opens on</span><div class="field" style="flex:0 0 auto; padding-right:9px"><input id="capsule-when" type="datetime-local" aria-labelledby="lbl-capsule-when"></div></div>
+                  <div class="row" style="padding:0"><span class="label" id="lbl-capsule-who">After the date</span>
+                    <div class="seg wide" role="radiogroup" aria-labelledby="lbl-capsule-who" data-seg="capsule-who"><button role="radio" data-value="lock">Also needs the lock</button><button role="radio" data-value="anyone">Anyone can open</button></div>
+                  </div>
+                  <div class="note warn-note" id="capsule-warn" hidden><span data-icon="warning" data-size="14"></span><span id="capsule-warn-text"></span></div>
+                  <div class="hint" id="capsule-hint">Opening it needs the internet once, to fetch the public drand beacon for that time.</div>
+                </div>
               </div>
               <div class="card pad">
                 <div class="card-title" style="padding-bottom:4px">Extras</div>
@@ -357,6 +371,7 @@
               <div class="info-line"><span>Length</span><span id="dec-length"></span></div>
               <div class="info-line"><span>Protection</span><span id="dec-lock-icon"><span data-icon="lock" data-size="13"></span></span><span id="dec-protection"></span></div>
               <div class="info-line" id="dec-signed-line" hidden><span>Signature</span><span>Signed (who is shown after opening)</span></div>
+              <div class="info-line" id="dec-capsule-line" hidden><span>Time capsule</span><span data-icon="clock" data-size="13"></span><span id="dec-capsule"></span></div>
               <div class="info-foot" id="dec-names-hidden"><span data-icon="document" data-size="13"></span>File names are shown after unlocking.</div>
               <div class="info-foot" id="dec-names-plain" hidden><span data-icon="document" data-size="13"></span><span id="dec-size"></span></div>
             </div>
@@ -375,6 +390,10 @@
                   <span class="label">Key file</span>
                   <span class="key-chip" id="dec-key-chip" hidden><span data-icon="key" data-size="13"></span><span id="dec-key-name"></span><button class="icon-btn" style="width:18px; height:18px; border-radius:9px" data-action="dec-clear-key" title="Clear" aria-label="Clear the key file"><span data-icon="close" data-size="9" data-stroke="2.2"></span></button></span>
                   <button class="btn small" data-action="dec-choose-key">Choose Key File…</button>
+                </div>
+                <div id="dec-beacon-row" style="display:flex; flex-direction:column; gap:6px; margin-top:12px" hidden>
+                  <div class="hint" id="dec-beacon-hint"></div>
+                  <div class="field" style="padding-right:9px"><input id="dec-beacon" type="text" placeholder="Beacon signature (only without internet)" spellcheck="false" aria-label="Beacon signature"></div>
                 </div>
               </div>
               <div class="card" style="padding:12px 16px 14px">

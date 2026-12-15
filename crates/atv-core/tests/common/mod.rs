@@ -56,6 +56,7 @@ pub fn encode_options(
         protection: None,
         recipients: Vec::new(),
         sign_with: None,
+        time_lock: None,
         verify: false,
         keep_unverified: false,
         frame_rate: None,
@@ -76,6 +77,7 @@ pub fn decode_options(
         output_dir: output_dir.to_path_buf(),
         protection: protection.cloned(),
         identity: None,
+        beacon: None,
         only: Vec::new(),
         tools: tools.clone(),
     }

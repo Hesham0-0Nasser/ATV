@@ -27,6 +27,7 @@
 - **Where is this video going?** Pick *Keep as a file*, *WhatsApp from a phone* or *YouTube* and ATV chooses the settings that were tested to work there. *Custom* lets you choose everything yourself.
 - **Encryption.** XChaCha20-Poly1305 with a key from a password (Argon2id), a key file, or both. An encrypted video looks like random static; without the secret it cannot be turned back into files. Passwords that are easy to guess are refused unless a key file is used too.
 - **Lock for people, and sign.** Create an identity, share its public file, and others can lock a video so that only you can open it, with no password to send. Videos can also carry your signature, kept inside the encryption. Both use post-quantum algorithms (ML-KEM-1024 and ML-DSA-87) together with X25519 and Ed25519, so they hold unless both are broken. The post-quantum libraries have not been independently audited yet. An identity file has no password: keep it private.
+- **Time capsules.** Lock a video to a date and time: nobody can open it before then, not even you. By default the password or people are still needed after the date; you can also let anyone with the video open it then. It uses the public drand beacon (the League of Entropy), so opening needs the internet once. Unlike the other locks, the time lock is not post-quantum.
 - **Contacts and groups.** Add people from their invite link or code, mark them Verified once you have compared fingerprints, and lock a video for a whole group in one step. Contacts stay on your computer; a video never says who it is locked for.
 - **Compression.** zstd with long-distance matching, so data repeated within 512 MB, such as copies of a file in different folders, is stored once. ATV measures the real size before you start.
 - **Restore from YouTube links.** Paste a link on the Decode screen; ATV downloads the best copy and restores it.
@@ -78,6 +79,8 @@ atv identity export me.atvid me.atvpub                 # the public file to shar
 atv identity invite me.atvid                           # your invite link, for Contacts in the app
 atv encode <input> -o v.mkv --to friend.atvpub --sign me.atvid   # lock for a friend, signed
 atv decode v.mkv -o restored --identity me.atvid
+atv encode <input> -o v.mkv --open-after 2027-06-01     # a time capsule, with a password too
+atv encode <input> -o v.mkv --open-after +30d --anyone-after-date   # anyone can open it after 30 days
 ```
 
 `atv encode --help` lists every option (`--res 4k`, `--key-file`, `--no-encrypt`, `--smallest`, `--av1`, `--fps`, ...).

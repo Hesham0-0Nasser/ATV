@@ -47,6 +47,7 @@ mod selective;
 mod stream;
 #[cfg(test)]
 mod testutil;
+mod timelock;
 mod tools;
 mod types;
 mod youtube;
@@ -70,6 +71,10 @@ pub use identity_file::{
 pub use invite::{APP_LINK_BASE, ContactId, Invite, InviteScanner, QR_PART_DATA, ScanProgress};
 pub use lab::{DamageReport, measure_damage};
 pub use selective::list;
+pub use timelock::{
+    BEACON_SERVERS, MAX_YEARS_AHEAD, WARN_YEARS_AHEAD, beacon_address, check_opening_time,
+    is_far_ahead, now as unix_now, opens_at as time_capsule_opens_at, parse_beacon,
+};
 pub use tools::{
     Release, Tool, install as install_tool, is_newer, latest_release, managed_program,
     program_file, program_version,
@@ -77,7 +82,7 @@ pub use tools::{
 pub use types::{
     CancelToken, Cell, DecodeOptions, DecodeReport, EncodeOptions, EncodeReport, Estimate, Event,
     FPS, FileList, ListOptions, ListedEntry, Mode, Preview, Resolution, RestoredFile, Stage,
-    VideoCodec, VideoInfo,
+    TimeLock, TimeLockInfo, VideoCodec, VideoInfo,
 };
 pub use youtube::{
     DownloadProgress, OnlineVideo, YouTubeLink, YtDlp, download as download_youtube,

@@ -1057,6 +1057,14 @@ pub struct EncodeRequest {
     /// Sign the video with the person's own identity.
     #[serde(default)]
     sign: bool,
+    /// Time capsule: when it opens, in Unix seconds (the page's date picker,
+    /// in local time). Combined with the lock above unless `anyone_after_date`.
+    #[serde(default)]
+    open_at: Option<i64>,
+    /// Time capsule for anyone: no other lock; whoever has the video can open
+    /// it after the date. The page asks for a confirmation first.
+    #[serde(default)]
+    anyone_after_date: bool,
     /// Total size of the inputs as measured on the page, for History.
     input_bytes: u64,
 }
@@ -1078,12 +1086,24 @@ pub fn start_encode(
     })?;
     let mode = messages::mode_from(&request.mode, request.cell, request.parity);
     let resolution = messages::resolution_from(&request.resolution);
-    let for_people = request.encrypt
+    let time_lock = request
+        .open_at
+        .map(|time| atv_core::TimeLock::at(time, request.anyone_after_date))
+        .transpose()
+        .map_err(|error| messages::explain(&error))?;
+    let anyone = time_lock.is_some_and(|lock| lock.anyone_after);
+    if time_lock.is_some() && !anyone && !request.encrypt {
+        return Err(plain_error(
+            "a time capsule needs a lock as well: turn on encryption, or choose Anyone after the date",
+        ));
+    }
+    let encrypt = request.encrypt && !anyone;
+    let for_people = encrypt
         && (!request.recipients.is_empty()
             || !request.contacts.is_empty()
             || !request.groups.is_empty()
             || request.include_me);
-    let protection = (request.encrypt && !for_people).then(|| Protection {
+    let protection = (encrypt && !for_people).then(|| Protection {
         password: request
             .password
             .filter(|password| !password.is_empty())
@@ -1134,7 +1154,7 @@ pub fn start_encode(
         let mut seen = std::collections::BTreeSet::new();
         recipients.retain(|public| seen.insert(public.fingerprint()));
     }
-    let sign_with = own(request.encrypt && request.sign)?;
+    let sign_with = own((encrypt || anyone) && request.sign)?;
     let output = PathBuf::from(&request.output);
     let options = EncodeOptions {
         inputs: request.inputs.iter().map(PathBuf::from).collect(),
@@ -1157,6 +1177,7 @@ pub fn start_encode(
             atv_core::VideoCodec::H264
         },
         older_format: false,
+        time_lock,
         tools,
     };
     let entry = Entry {
@@ -1165,14 +1186,14 @@ pub fn start_encode(
         date: chrono::Utc::now().timestamp(),
         resolution: resolution.label().to_string(),
         mode: messages::mode_short(&mode),
-        encrypted: request.encrypt,
+        encrypted: encrypt || anyone,
         size: request.input_bytes,
         outcome: Outcome::Failed,
         path: Some(output),
     };
     let kind = Kind::Encode {
         compress: request.compress,
-        encrypt: request.encrypt,
+        encrypt: encrypt || anyone,
         verify: request.verify,
     };
     let cancel = claim_job(&state)?;
@@ -1183,7 +1204,7 @@ pub fn start_encode(
             &mut |event| send_update(&app, &mut tracker, &event),
             &cancel,
         );
-        let finished = encode_finished(result, entry);
+        let finished = encode_finished(result, entry, anyone);
         job_ended(&app, finished);
     });
     Ok(())
@@ -1272,12 +1293,29 @@ enum Finished {
 }
 
 /// The reminder on the "video created" screen: what is needed to open it.
-fn keep_note(report: &EncodeReport) -> String {
+fn keep_note(report: &EncodeReport, anyone: bool) -> String {
     let signed = if report.signed {
         " It carries your signature."
     } else {
         ""
     };
+    if let Some(opens_at) = report.opens_at {
+        let when = messages::local_time(opens_at);
+        return if anyone {
+            format!(
+                "This time capsule opens on {when}. Until then nobody can open it, not even you; after that, anyone who has the video can.{signed}"
+            )
+        } else if report.recipients > 0 {
+            format!(
+                "This time capsule opens on {when}, and then only {} can open it, each with their own identity file.{signed}",
+                text::plural(u64::from(report.recipients), "person")
+            )
+        } else {
+            format!(
+                "This time capsule opens on {when}. Keep the password or key file: it is needed then too.{signed}"
+            )
+        };
+    }
     if report.recipients > 0 {
         format!(
             "Only {} can open this video, each with their own identity file.{signed}",
@@ -1293,6 +1331,7 @@ fn keep_note(report: &EncodeReport) -> String {
 fn encode_finished(
     result: Result<EncodeReport, AtvError>,
     mut entry: Entry,
+    anyone: bool,
 ) -> (Finished, Option<Entry>) {
     match result {
         Ok(report) => {
@@ -1319,7 +1358,7 @@ fn encode_finished(
                     }
                 ),
                 verified: report.verified,
-                keep_note: keep_note(&report),
+                keep_note: keep_note(&report, anyone),
             };
             (finished, Some(entry))
         }
@@ -1410,6 +1449,40 @@ pub struct VideoView {
     copy_height: u32,
     /// ATV format version: 3 for Robust videos made since 14 Nov 2026.
     version: u8,
+    /// Set when the video is a time capsule.
+    time_capsule: Option<TimeCapsuleView>,
+}
+
+/// A time capsule's lock, as the video card shows it.
+#[derive(Serialize)]
+pub struct TimeCapsuleView {
+    /// Unix seconds; `None` for a beacon this ATV doesn't know.
+    opens_at: Option<i64>,
+    /// `1 June 2027 at 14:30`, on this computer's clock.
+    opens: String,
+    /// Its time has come (it still needs the internet once, or a beacon).
+    open_now: bool,
+    /// No other lock: anyone with the video can open it after the date.
+    anyone: bool,
+    /// Where the beacon can be read by hand, for a computer that is offline.
+    beacon_address: String,
+}
+
+impl TimeCapsuleView {
+    fn of(lock: &atv_core::TimeLockInfo) -> Self {
+        TimeCapsuleView {
+            opens_at: lock.opens_at,
+            opens: lock
+                .opens_at
+                .map(messages::local_time)
+                .unwrap_or_else(|| "a time this ATV does not know".to_string()),
+            open_now: lock
+                .opens_at
+                .is_some_and(|time| time <= atv_core::unix_now()),
+            anyone: lock.anyone_after,
+            beacon_address: atv_core::beacon_address(lock.round),
+        }
+    }
 }
 
 /// Read a video's header (and a thumbnail) to show what it is.
@@ -1467,6 +1540,7 @@ pub async fn probe_video(app: AppHandle, path: String) -> Result<VideoView, Erro
             .map(|(_, height)| height)
             .unwrap_or_else(|| info.resolution.height()),
         version: info.format_version,
+        time_capsule: info.time_lock.as_ref().map(TimeCapsuleView::of),
     })
 }
 
@@ -1514,6 +1588,10 @@ pub struct DecodeRequest {
     /// The identity file (.atvid) for a video locked for people.
     #[serde(default)]
     identity: Option<String>,
+    /// A time capsule's drand beacon signature in hex, typed by hand on a
+    /// computer that cannot reach drand. Fetched when `None`.
+    #[serde(default)]
+    beacon: Option<String>,
     /// From the probe, for History and the stage list.
     resolution: String,
     mode: String,
@@ -1547,6 +1625,13 @@ pub fn start_decode(
         .map(|path| state.identity_at(Path::new(path)))
         .transpose()
         .map_err(|error| messages::explain(&error))?;
+    let beacon = request
+        .beacon
+        .as_deref()
+        .filter(|text| !text.trim().is_empty())
+        .map(atv_core::parse_beacon)
+        .transpose()
+        .map_err(|error| messages::explain(&error))?;
     let video = PathBuf::from(&request.video);
     let options = DecodeOptions {
         video: video.clone(),
@@ -1554,6 +1639,7 @@ pub fn start_decode(
         protection,
         identity,
         only: Vec::new(),
+        beacon,
         tools,
     };
     let entry = Entry {
