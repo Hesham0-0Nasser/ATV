@@ -261,7 +261,13 @@
                   <div id="lock-people" style="display:flex; flex-direction:column; gap:10px" hidden>
                     <div class="hint">Only the people you add can open this video, each with their own identity file. The video does not say who they are. Locked with ML-KEM-1024 and X25519, so it also holds against future quantum computers.</div>
                     <div id="people-list" style="display:flex; flex-direction:column; gap:6px"></div>
-                    <div class="row" style="gap:8px"><button class="btn small" data-action="add-person">Add Person…</button><span class="hint">Choose their public file (.atvpub)</span></div>
+                    <div id="pick-box" class="pick-box">
+                      <div class="row" style="gap:8px; height:24px"><span class="label" style="font-weight:600">Contacts and groups</span><span class="caption-text" id="pick-count"></span></div>
+                      <div class="pick-list" id="pick-list"></div>
+                      <div class="hint" id="pick-empty" hidden>No contacts yet. Add people from their invite link in Settings › People, or choose their public file below.</div>
+                    </div>
+                    <div class="note warn-note" id="pick-unverified" hidden><span data-icon="warning" data-size="14"></span><span id="pick-unverified-text"></span></div>
+                    <div class="row" style="gap:8px"><button class="btn small" data-action="add-person">Add Person…</button><span class="hint">Or choose their public file (.atvpub)</span></div>
                     <div class="field-error" id="people-error" hidden><span data-icon="error-circle" data-size="14"></span><span id="people-error-text"></span></div>
                     <div class="row" id="include-me-row" style="padding:2px 0"><div class="label" id="lbl-me">Also lock it for me</div><button class="switch" role="switch" aria-labelledby="lbl-me" data-switch="include-me"></button></div>
                   </div>
@@ -444,6 +450,10 @@
               <div style="color:var(--text2)" id="restored-summary"></div>
               <div class="caption-text" style="font-size:12px" id="restored-repaired"></div>
               <div class="caption-text" style="font-size:12px; display:flex; align-items:center; gap:6px" id="restored-signer" hidden><span data-icon="shield-check" data-size="13" data-stroke="1.6"></span><span id="restored-signer-text"></span></div>
+              <div class="signer-status" id="signer-status" hidden>
+                <span class="badge" id="signer-badge"></span><span class="hint" id="signer-line"></span>
+                <span class="row" style="gap:6px; margin-left:auto" id="signer-actions" hidden><button class="btn small" data-action="signer-not-now">Not Now</button><button class="btn small primary" data-action="signer-add">Add to Contacts</button></span>
+              </div>
             </div>
           </div>
           <div class="card" style="padding:6px; min-height:0; overflow:auto"><div id="restored-items"></div><div class="caption-text" style="padding:6px 10px" id="restored-more"></div></div>
@@ -538,6 +548,78 @@
               <div class="field-error" id="identity-error" style="margin-top:8px" hidden><span data-icon="error-circle" data-size="14"></span><span id="identity-error-text"></span></div>
               <div class="note" style="margin-top:12px"><span data-icon="info" data-size="14"></span><span>The identity file holds your secret. With a passphrase, a copy of the file is useless without it. Without one, anyone who has the file can open videos locked for you and sign as you. If you forget the passphrase, nobody can open the identity again, not even ATV. Back up the file, because a lost file cannot be recovered either.</span></div>
             </div>
+            <div class="card pad" id="people-card">
+              <div class="row" style="padding-bottom:8px"><span class="card-title" style="padding:0">People</span></div>
+                <div class="seg people-tabs" role="radiogroup" aria-label="People" data-seg="people-tab"><button role="radio" data-value="contacts">Contacts</button><button role="radio" data-value="groups">Groups</button><button role="radio" data-value="invite">My Invite</button><button role="radio" data-value="inbox">Inbox</button></div>
+              <div class="field-error" id="people-problem" hidden><span data-icon="error-circle" data-size="14"></span><span id="people-problem-text"></span></div>
+
+              <div id="people-contacts">
+                <div class="row" style="gap:8px">
+                  <div class="field" style="flex:1"><input id="invite-paste" type="text" placeholder="Paste an invite link" spellcheck="false" autocomplete="off" aria-label="Invite link"></div>
+                  <button class="btn small primary" data-action="invite-check" id="invite-check">Add…</button>
+                  <button class="btn small" data-action="invite-file">Open File…</button>
+                </div>
+                <div class="field-error" id="invite-error" style="margin-top:8px" hidden><span data-icon="error-circle" data-size="14"></span><span id="invite-error-text"></span></div>
+                <div class="contact-list" id="contact-list"></div>
+                <div class="hint" id="contacts-empty" style="padding:8px 0" hidden>No contacts yet. Ask people for their invite link, or send them yours from My Invite.</div>
+                <div class="contact-detail" id="contact-detail" hidden>
+                  <div class="row" style="gap:8px"><span class="label" style="font-weight:600" id="cd-name"></span><span class="badge" id="cd-badge"></span><span style="flex:1"></span><button class="icon-btn" data-action="contact-close" title="Close" aria-label="Close"><span data-icon="close" data-size="10" data-stroke="2.2"></span></button></div>
+                  <div class="hint" id="cd-sent"></div>
+                  <div class="row" style="gap:8px; margin-top:8px"><div class="field" style="flex:1"><input id="cd-rename" type="text" maxlength="63" placeholder="Your name for them" spellcheck="false" aria-label="Your name for this contact"></div><button class="btn small" data-action="contact-rename">Save Name</button></div>
+                  <div class="compare" id="cd-compare" hidden>
+                    <div class="hint">Read these five groups aloud with them, in person or on a call. They read theirs from My Invite.</div>
+                    <div class="fp-groups" id="cd-groups"></div>
+                    <div class="row" style="gap:8px; justify-content:flex-end"><button class="btn small" data-action="compare-no">They Don’t Match</button><button class="btn small primary" data-action="compare-yes">They Match</button></div>
+                  </div>
+                  <div class="field-error" id="cd-mismatch" hidden><span data-icon="warning" data-size="14"></span><span id="cd-mismatch-text"></span></div>
+                  <div class="row" style="gap:8px; margin-top:10px; flex-wrap:wrap" id="cd-actions">
+                    <button class="btn small" data-action="compare-start" id="cd-compare-start">Compare Fingerprints</button>
+                    <button class="btn small" data-action="contact-unverify" id="cd-unverify" hidden>Mark Not Verified</button>
+                    <span style="flex:1"></span>
+                    <button class="btn small" data-action="contact-remove" id="cd-remove">Remove…</button>
+                    <button class="btn small danger" data-action="contact-remove-yes" id="cd-remove-yes" hidden>Remove Contact</button>
+                  </div>
+                  <div class="hint" style="margin-top:6px">On a phone, Scan Their Code verifies in person in one step.</div>
+                </div>
+              </div>
+
+              <div id="people-groups" hidden>
+                <div class="contact-list" id="group-list"></div>
+                <div class="hint" id="groups-empty" style="padding:8px 0" hidden>Groups are named lists of contacts, kept on this computer. Lock a video for a whole group in one step.</div>
+                <div class="contact-detail" id="group-editor" hidden>
+                  <div class="field"><input id="ge-name" type="text" maxlength="63" placeholder="Group name, such as Family" spellcheck="false" aria-label="Group name"></div>
+                  <div class="pick-list" id="ge-members" style="margin-top:8px"></div>
+                  <div class="row" style="gap:8px; margin-top:10px"><button class="btn small" data-action="group-delete" id="ge-delete">Delete Group…</button><span style="flex:1"></span><button class="btn small" data-action="group-cancel">Cancel</button><button class="btn small primary" data-action="group-save" id="ge-save">Save</button></div>
+                </div>
+                <div class="row" style="gap:8px; margin-top:8px" id="group-new-row"><button class="btn small" data-action="group-new">New Group…</button></div>
+              </div>
+
+              <div id="people-invite" hidden>
+                <div class="hint" id="invite-none">Create your identity above first. Your invite carries your name and public keys, never your secret.</div>
+                <div id="invite-locked" hidden><div class="hint">Your identity is locked. Unlock it to show your invite.</div><button class="btn small" style="margin-top:8px" data-action="invite-unlock">Unlock…</button></div>
+                <div id="invite-have" hidden>
+                  <div class="invite-wrap">
+                    <canvas id="invite-qr" width="232" height="232" aria-label="Your invite code"></canvas>
+                    <div style="display:flex; flex-direction:column; gap:4px; min-width:0">
+                      <span class="label" style="font-weight:600" id="invite-name"></span>
+                      <span class="mono" style="font-size:12px; user-select:text" id="invite-fp"></span>
+                      <span class="hint" id="invite-frame"></span>
+                      <span class="hint">On a phone, Contacts › Scan Code reads this in one or two seconds and marks you Verified in person.</span>
+                    </div>
+                  </div>
+                  <textarea class="invite-link mono" id="invite-link" readonly rows="2" aria-label="Your invite link"></textarea>
+                  <div class="row" style="gap:8px; margin-top:8px"><button class="btn small primary" data-action="invite-copy" id="invite-copy">Copy Invite Link</button><button class="btn small" data-action="export-identity">Save Public File…</button><span class="hint" id="invite-copied"></span></div>
+                  <div class="hint" style="margin-top:6px">Some chat apps cut long links: send the public file too.</div>
+                </div>
+                <div class="field-error" id="invite-mine-error" style="margin-top:8px" hidden><span data-icon="error-circle" data-size="14"></span><span id="invite-mine-error-text"></span></div>
+              </div>
+
+              <div id="people-inbox" hidden>
+                <div class="row" style="gap:10px; padding:6px 0"><span data-icon="inbox" data-size="20"></span><span class="label" style="font-weight:600">Inbox is coming later</span></div>
+                <div class="hint">Later you will be able to send a locked video to contacts from inside ATV. For now, send it with any app; only the people you locked it for can open it.</div>
+              </div>
+              <div class="note" style="margin-top:12px"><span data-icon="info" data-size="14"></span><span>Contacts stay on this computer. Verified is your own note: nobody else sees it. A video never says who it is locked for, or which group.</span></div>
+            </div>
             <div class="card pad" id="tools-card">
               <div class="row" style="padding:12px 0 2px"><span class="label" style="font-weight:600">Tools</span><span class="caption-text" id="tools-checked"></span><button class="btn small" data-action="wz-again" id="wz-again">Run Setup</button><button class="btn small" data-action="tools-check" id="tools-check">Check for Updates</button></div>
               <div class="hint" style="padding-bottom:6px">ATV installs these from their official releases and checks every download against the checksum the project publishes.</div>
@@ -599,6 +681,17 @@
       <div class="field-error" id="pass-error" style="margin-top:6px" hidden><span data-icon="error-circle" data-size="14"></span><span id="pass-error-text"></span></div>
       <div class="actions"><button class="btn" type="button" id="pass-cancel" data-action="pass-cancel">Cancel</button><button class="btn primary" type="submit" id="pass-go"></button></div>
     </form>
+  </div>
+
+  <!-- Add a contact from an invite -->
+  <div class="scrim" id="add-dialog" hidden>
+    <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="add-title" aria-describedby="add-body">
+      <div class="title" id="add-title"></div>
+      <div class="mono" style="font-size:12px; user-select:text; margin-top:4px" id="add-fp"></div>
+      <div class="body" id="add-body"></div>
+      <div class="field-error" id="add-error" style="margin-top:6px" hidden><span data-icon="error-circle" data-size="14"></span><span id="add-error-text"></span></div>
+      <div class="actions" id="add-actions"></div>
+    </div>
   </div>
 
   <!-- Confirm dialog -->

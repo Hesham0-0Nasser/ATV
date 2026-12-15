@@ -20,6 +20,8 @@ pub struct Locations {
     pub downloads: PathBuf,
     /// ATV's own copies of ffmpeg, yt-dlp and Deno (spec 9.5b).
     pub tools: PathBuf,
+    /// Contacts and groups (social v1), readable by this user only.
+    pub contacts: PathBuf,
 }
 
 impl Locations {
@@ -31,6 +33,7 @@ impl Locations {
             history: dirs.data_dir().join("history.json"),
             downloads: dirs.cache_dir().join("downloads"),
             tools: dirs.data_local_dir().join("tools"),
+            contacts: dirs.data_dir().join("contacts.json"),
         })
     }
 }

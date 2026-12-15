@@ -50,6 +50,10 @@ pub struct Shared {
     /// memory only (wiped when dropped) until the app closes, "Lock Now", or
     /// [`UNLOCK_TIMEOUT`] without use.
     pub unlocked: Mutex<Option<Unlocked>>,
+    /// Contacts and groups (social v1). When the file could not be read,
+    /// `contacts_problem` says why and nothing is saved over it.
+    pub contacts: Mutex<atv_core::ContactBook>,
+    pub contacts_problem: Mutex<Option<String>>,
 }
 
 /// An identity unlocked with its passphrase, and where its file is.
@@ -73,7 +77,20 @@ impl Shared {
             .as_ref()
             .map(|places| store::load_history(&places.history))
             .unwrap_or_default();
+        let (contacts, contacts_problem) = match locations
+            .as_ref()
+            .map(|places| atv_core::ContactBook::load(&places.contacts))
+        {
+            Some(Ok(book)) => (book, None),
+            Some(Err(error)) => (
+                atv_core::ContactBook::default(),
+                Some(messages::capitalise(&error.to_string())),
+            ),
+            None => (atv_core::ContactBook::default(), None),
+        };
         Shared {
+            contacts: Mutex::new(contacts),
+            contacts_problem: Mutex::new(contacts_problem),
             locations,
             settings: Mutex::new(settings),
             history: Mutex::new(history),
@@ -108,7 +125,7 @@ impl Shared {
     /// it has no passphrase, or the one unlocked earlier in this session.
     /// `IdentityLocked` when it has a passphrase and is not unlocked: the
     /// page then asks for the passphrase and tries again.
-    fn identity_at(&self, path: &Path) -> Result<atv_core::Identity, AtvError> {
+    pub(crate) fn identity_at(&self, path: &Path) -> Result<atv_core::Identity, AtvError> {
         {
             let mut unlocked = lock(&self.unlocked);
             if unlocked
@@ -145,14 +162,14 @@ impl Shared {
 }
 
 /// A lock that still works after a panic elsewhere: the data is plain values.
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Run blocking work off the async runtime's own threads.
-async fn blocking<T: Send + 'static>(
+pub(crate) async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, String> {
     tauri::async_runtime::spawn_blocking(work)
@@ -340,13 +357,13 @@ pub fn forget_identity(state: State<'_, Shared>) -> SettingsView {
 }
 
 /// A plain message as an error the page can show.
-fn plain_error(message: impl Into<String>) -> ErrorView {
+pub(crate) fn plain_error(message: impl Into<String>) -> ErrorView {
     messages::explain(&AtvError::InvalidInput {
         message: message.into(),
     })
 }
 
-fn own_identity_path(state: &Shared) -> Result<PathBuf, ErrorView> {
+pub(crate) fn own_identity_path(state: &Shared) -> Result<PathBuf, ErrorView> {
     lock(&state.settings)
         .identity_path
         .clone()
@@ -1028,6 +1045,12 @@ pub struct EncodeRequest {
     /// password or key file.
     #[serde(default)]
     recipients: Vec<String>,
+    /// Lock it for these contacts (contact IDs) and the members of these
+    /// groups (group IDs), from Settings › People (social v1).
+    #[serde(default)]
+    contacts: Vec<String>,
+    #[serde(default)]
+    groups: Vec<String>,
     /// Also lock it for the person's own identity, so they can open it too.
     #[serde(default)]
     include_me: bool,
@@ -1055,7 +1078,11 @@ pub fn start_encode(
     })?;
     let mode = messages::mode_from(&request.mode, request.cell, request.parity);
     let resolution = messages::resolution_from(&request.resolution);
-    let for_people = request.encrypt && (!request.recipients.is_empty() || request.include_me);
+    let for_people = request.encrypt
+        && (!request.recipients.is_empty()
+            || !request.contacts.is_empty()
+            || !request.groups.is_empty()
+            || request.include_me);
     let protection = (request.encrypt && !for_people).then(|| Protection {
         password: request
             .password
@@ -1086,6 +1113,20 @@ pub fn start_encode(
                     .map_err(|error| messages::explain(&error))?,
             );
         }
+        let picked = request
+            .contacts
+            .iter()
+            .map(|text| {
+                atv_core::ContactId::parse(text).ok_or_else(|| {
+                    plain_error("A contact you picked is no longer in your contacts.")
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        recipients.extend(
+            lock(&state.contacts)
+                .recipients(&picked, &request.groups)
+                .map_err(|error| messages::explain(&error))?,
+        );
         if let Some(me) = own(request.include_me)? {
             recipients.push(me.public().map_err(|error| messages::explain(&error))?);
         }
@@ -1191,6 +1232,9 @@ pub struct RestoredItem {
 struct SignerView {
     name: String,
     fingerprint: String,
+    /// The signer's public file text, so the page can compare it with the
+    /// contacts and offer Add to Contacts.
+    public: String,
 }
 
 /// How a job ended, as the page needs it.
@@ -1589,6 +1633,7 @@ fn decode_finished(
                 signer: report.signer.as_ref().map(|signer| SignerView {
                     name: signer.name.clone(),
                     fingerprint: signer.fingerprint.clone(),
+                    public: signer.public.to_text(),
                 }),
             };
             (finished, Some(entry))

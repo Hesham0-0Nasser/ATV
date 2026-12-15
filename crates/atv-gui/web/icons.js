@@ -28,6 +28,11 @@ export const ICONS = {
   link: '<path d="M6.6 9.4l2.8-2.8"/><path d="M7.4 4.8l1.1-1.1a2.6 2.6 0 013.7 3.7l-1.1 1.1M8.6 11.2l-1.1 1.1a2.6 2.6 0 01-3.7-3.7l1.1-1.1"/>',
   globe: '<circle cx="8" cy="8" r="6.2"/><path d="M1.8 8h12.4M8 1.8c1.7 1.8 2.5 3.8 2.5 6.2S9.7 12.4 8 14.2C6.3 12.4 5.5 10.4 5.5 8S6.3 3.6 8 1.8z"/>',
   "video-off": '<rect x="1.8" y="3.3" width="12.4" height="9.4" rx="2.2"/><path d="M6 6l4 4M10 6l-4 4"/>',
+  person: '<circle cx="8" cy="5.4" r="2.6"/><path d="M3 13.6c.6-2.6 2.6-4 5-4s4.4 1.4 5 4"/>',
+  people: '<circle cx="6" cy="5.6" r="2.3"/><path d="M1.8 13.4c.5-2.3 2.2-3.6 4.2-3.6s3.7 1.3 4.2 3.6"/><path d="M10.4 3.5a2.3 2.3 0 0 1 0 4.4M11.8 9.9c1.2.5 2 1.7 2.4 3.5"/>',
+  qr: '<rect x="2" y="2" width="4.6" height="4.6" rx="0.8"/><rect x="9.4" y="2" width="4.6" height="4.6" rx="0.8"/><rect x="2" y="9.4" width="4.6" height="4.6" rx="0.8"/><path d="M9.4 9.4h1.8v1.8M14 9.4v1.8M9.4 14h4.6v-1"/>',
+  copy: '<rect x="5.2" y="5.2" width="8.6" height="8.6" rx="1.8"/><path d="M10.8 5.2V3.6a1.4 1.4 0 0 0-1.4-1.4H3.6a1.4 1.4 0 0 0-1.4 1.4v5.8a1.4 1.4 0 0 0 1.4 1.4h1.6"/>',
+  inbox: '<path d="M2 9.2 3.8 3h8.4L14 9.2V13H2z"/><path d="M2 9.2h3.6l.9 1.6h3l.9-1.6H14"/>',
 };
 
 /** An SVG element string for an icon. */

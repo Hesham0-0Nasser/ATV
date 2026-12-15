@@ -13,6 +13,8 @@
 //!   people ([`PublicIdentity`]) and sign them. [`create_identity`] and
 //!   [`relock_identity`] keep it locked with a passphrase, or sealed by a
 //!   phone's secure hardware ([`DeviceKeystore`]).
+//! - [`Invite`] shares a public identity as a link or an animated QR code;
+//!   [`ContactBook`] keeps contacts, groups and who is verified (social v1).
 //! - [`measure_damage`] compares a copy of a video with its original (for testing sites).
 //! - [`find_ytdlp`], [`youtube_details`] and [`download_youtube`] fetch a video from YouTube.
 //! - [`latest_release`] and [`install_tool`] keep ffmpeg, yt-dlp and Deno up to date.
@@ -26,6 +28,7 @@
 #![allow(clippy::chunks_exact_to_as_chunks)]
 
 mod archive;
+mod contacts;
 mod crypto;
 mod decode;
 mod encode;
@@ -35,6 +38,7 @@ mod format;
 mod frames;
 mod identity;
 mod identity_file;
+mod invite;
 mod lab;
 mod ldpc;
 mod progress;
@@ -46,6 +50,7 @@ mod tools;
 mod types;
 mod youtube;
 
+pub use contacts::{AddCheck, AddedVia, Contact, ContactBook, Group, SignerStatus, Verification};
 pub use crypto::{
     MIN_PASSWORD_SCORE, PasswordStrength, Protection, SecretString, generate_key_file,
     password_strength,
@@ -60,6 +65,7 @@ pub use identity_file::{
     inspect_identity, open_identity_on_device, read_identity, read_public_identity,
     relock_identity, unlock_identity, write_identity, write_public_identity,
 };
+pub use invite::{APP_LINK_BASE, ContactId, Invite, InviteScanner, QR_PART_DATA, ScanProgress};
 pub use lab::{DamageReport, measure_damage};
 pub use tools::{
     Release, Tool, install as install_tool, is_newer, latest_release, managed_program,

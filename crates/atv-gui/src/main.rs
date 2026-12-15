@@ -9,6 +9,7 @@ mod files;
 mod jobs;
 mod messages;
 mod platform;
+mod social;
 mod store;
 mod text;
 
@@ -50,6 +51,21 @@ fn main() {
             commands::set_identity_passphrase,
             commands::export_public_identity,
             commands::choose_recipient,
+            social::people,
+            social::my_invite,
+            social::check_invite,
+            social::check_invite_file,
+            social::add_contact,
+            social::rename_contact,
+            social::remove_contact,
+            social::mark_compared,
+            social::mark_not_verified,
+            social::create_group,
+            social::update_group,
+            social::delete_group,
+            social::signer_status,
+            social::add_signer,
+            social::dismiss_signer,
             commands::start_encode,
             commands::cancel_job,
             commands::pick_video,

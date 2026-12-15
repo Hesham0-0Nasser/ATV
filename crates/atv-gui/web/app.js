@@ -34,6 +34,7 @@ const S = {
     lockKind: "secret", // "secret": password and/or key file; "people": locked for identities
     recipients: [], // { name, fingerprint, path }
     includeMe: true, sign: false, peopleError: "",
+    pickContacts: [], pickGroups: [], // contacts and groups chosen in the people lock (ids)
     pw: null, // { score, enough, warning } for the password being typed
     packed: null, // { key, bytes } once the items' compressed size is measured
     chosenOutput: null, output: null,
@@ -46,6 +47,7 @@ const S = {
     out: null, // { path, friendly }
     unlockError: "",
     result: null,
+    signer: null, // { status, contact_name, dismissed, own, public } for a signed video
   },
   yt: {
     text: "", // the link as last typed or pasted
@@ -62,6 +64,15 @@ const S = {
   pass: null, // the passphrase dialog: { mode: "unlock" | "add" | "change" | "remove", busy, error, strength, done }
   identityPw: null, // { score, enough } for the passphrase typed when creating an identity
   drag: null, // number of items being dragged over the window
+  people: {
+    tab: "contacts", // contacts | groups | invite | inbox
+    contacts: [], groups: [], problem: null, // from the Rust side (social.rs)
+    error: "", inviteError: "",
+    selected: null, comparing: false, mismatch: "", confirmRemove: false,
+    group: null, // the group being edited: { id (null when new), members, confirmDelete, error }
+    add: null, // the add sheet: { check, error, added }
+    invite: null, inviteState: "idle", inviteMineError: "", copied: "",
+  },
 };
 
 // ------------------------------------------------------------ look and feel
@@ -178,7 +189,7 @@ function resetPasswordFields() {
   $("pw-eye").title = "Show password";
 }
 
-const plural = (count, noun) => `${count} ${noun}${count === 1 ? "" : "s"}`;
+const plural = (count, noun, many = `${noun}s`) => `${count} ${count === 1 ? noun : many}`;
 
 function fail(message) {
   // An unexpected failure talking to the Rust side: show it rather than do nothing.
@@ -252,7 +263,7 @@ function render() {
   if (screen === "decode") renderDecode();
   if (screen === "error") renderError();
   if (screen === "history") renderHistory();
-  if (screen === "settings") renderSettings();
+  if (screen === "settings") renderSettings(); else stopQr();
   if (screen === "running") renderRunHeader();
   renderTools();
 
@@ -267,6 +278,8 @@ function render() {
   // Dialog
   show($("dialog"), S.dialog !== null);
   renderPassDialog();
+  renderAddDialog();
+  if (screen === "dec-done") renderSigner();
 }
 
 function renderSetup() {
@@ -569,10 +582,11 @@ function renderEncode() {
     <div class="row" style="gap:8px">
       <span class="key-chip" style="max-width:none; flex:1" title="${esc(person.fingerprint)}">${icon("key", 13, 1.3)}<span>${esc(person.name)}</span><span class="caption-text" style="margin-left:auto">${esc(person.fingerprint)}</span><button class="icon-btn" style="width:18px; height:18px; border-radius:9px" data-action="remove-person" data-index="${index}" title="Remove" aria-label="Remove ${esc(person.name)}">${icon("close", 9, 2.2)}</button></span>
     </div>`).join("");
+  renderPicker(people);
   $("protection-note").textContent = !e.encrypt
     ? "Encryption is off: anyone with the video can restore the files."
     : people
-      ? "Only the people you add can recover the files. Without their identity file, nobody can."
+      ? "Only the people you choose can recover the files. Without their identity file, nobody can."
       : "Without the password or key file, the files cannot be recovered.";
   const password = $("password").value;
   const confirm = $("confirm").value;
@@ -619,7 +633,7 @@ function renderEncode() {
   $("sum-frames").textContent = measuring || !summary ? "—" : summary.frames;
   let reason = "";
   if (measuring) reason = "Measuring the items…";
-  else if (people && e.recipients.length === 0 && !(me && e.includeMe)) reason = "Add a person to lock the video for";
+  else if (people && e.recipients.length === 0 && pickedPeople().length === 0 && !(me && e.includeMe)) reason = "Choose a person to lock the video for";
   else if (secretMode && !usesPassword && !e.keyFile) reason = "Add a password or a key file";
   else if (secretMode && usesPassword && !e.keyFile && !e.pw) reason = "Checking the password…";
   else if (weak) reason = "Choose a harder password, or add a key file";
@@ -869,6 +883,7 @@ function renderSettings() {
     || (idPass.length > 0 && (idPass !== idPass2 || !idPw?.enough));
   show($("identity-error"), Boolean(S.identityError));
   $("identity-error-text").textContent = S.identityError ?? "";
+  renderPeople();
   $("set-out").textContent = s.output_folder_friendly;
   $("set-out").title = s.output_folder;
   const f = S.ffmpeg;
@@ -947,6 +962,8 @@ function jobFinished(finished) {
       $("restored-summary").textContent = finished.summary;
       $("restored-repaired").textContent = finished.repaired;
       show($("restored-signer"), Boolean(finished.signer));
+      S.dec.signer = null;
+      if (finished.signer?.public) loadSigner(finished.signer.public);
       $("restored-signer-text").textContent = finished.signer
         ? `Signed by ${finished.signer.name} (${finished.signer.fingerprint}). The signature is valid; anyone can pick any name, so check the fingerprint with the sender.`
         : "";
@@ -1109,6 +1126,8 @@ async function startEncode() {
     password: e.encrypt && !people && password ? password : null,
     key_file: e.encrypt && !people && e.keyFile ? e.keyFile.path : null,
     recipients: people ? e.recipients.map((person) => person.path) : [],
+    contacts: people ? e.pickContacts : [],
+    groups: people ? e.pickGroups : [],
     include_me: people && e.includeMe && Boolean(S.settings.identity),
     sign: e.encrypt && e.sign && Boolean(S.settings.identity),
     input_bytes: e.items.reduce((sum, item) => sum + (item.bytes || 0), 0),
@@ -1331,7 +1350,7 @@ const ACTIONS = {
     } catch (error) { S.identityError = String(error); }
     render();
   },
-  "forget-identity": async () => { S.settings = await invoke("forget_identity"); S.enc.sign = false; render(); },
+  "forget-identity": async () => { S.settings = await invoke("forget_identity"); S.enc.sign = false; S.people.invite = null; render(); },
   "export-identity": async () => {
     try { await withIdentity(() => invoke("export_public_identity")); S.identityError = ""; }
     catch (error) { S.identityError = error === CANCELLED ? "" : errorText(error); }
@@ -1600,6 +1619,462 @@ async function submitPassphrase() {
   }
 }
 
+// ------------------------------------------------------------------- people
+// Settings › People (social v1): contacts, groups and your invite. The Rust
+// side (social.rs) keeps the contacts file; every change returns the lists.
+
+/** Set innerHTML only when it changed, so focus and scroll stay put. */
+function setHtml(element, html) {
+  if (element.dataset.html === html) return;
+  element.innerHTML = html;
+  element.dataset.html = html;
+}
+
+function setPeople(view) {
+  const p = S.people;
+  p.contacts = view.contacts;
+  p.groups = view.groups;
+  p.problem = view.problem;
+  const ids = new Set(p.contacts.map((c) => c.id));
+  const groupIds = new Set(p.groups.map((g) => g.id));
+  if (p.selected && !ids.has(p.selected)) closeContact();
+  if (p.group?.id && !groupIds.has(p.group.id)) p.group = null;
+  if (p.group) p.group.members = p.group.members.filter((id) => ids.has(id));
+  S.enc.pickContacts = S.enc.pickContacts.filter((id) => ids.has(id));
+  S.enc.pickGroups = S.enc.pickGroups.filter((id) => groupIds.has(id));
+}
+
+/** Run a change on the contacts; an error shows on the People card. */
+async function peopleChange(command, args, onError = (text) => { S.people.error = text; }) {
+  try {
+    setPeople(await invoke(command, args));
+    S.people.error = "";
+    return true;
+  } catch (error) {
+    onError(peopleError(error));
+    return false;
+  } finally { render(); }
+}
+
+/** People errors read as one sentence: the Rust side's text, without its title. */
+function peopleError(error) {
+  const text = typeof error === "string" ? error : error?.text ?? errorText(error);
+  return /[.!?]$/.test(text) ? text : `${text}.`;
+}
+
+const contactById = (id) => S.people.contacts.find((c) => c.id === id);
+const verified = (contact) => contact.verification !== "not_verified";
+
+function badge(contact) {
+  if (contact.verification === "in_person") return `<span class="badge good">Verified in person</span>`;
+  if (contact.verification === "compared") return `<span class="badge good">Verified</span>`;
+  return `<span class="badge">Not verified</span>`;
+}
+
+function fingerprintGroups(fingerprint) {
+  return fingerprint.split("-").slice(1);
+}
+
+function dateText(seconds) {
+  return seconds ? new Date(seconds * 1000).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" }) : "";
+}
+
+function contactRow(contact) {
+  const current = S.people.selected === contact.id ? ` aria-current="true"` : "";
+  return `<button class="contact-row" data-action="contact-open" data-id="${esc(contact.id)}"${current}>
+    <span class="tile">${icon("person", 15, 1.3)}</span>
+    <span class="names"><span>${esc(contact.name)}</span><span>${esc(contact.fingerprint)}</span></span>
+    ${badge(contact)}
+  </button>`;
+}
+
+function groupRow(group) {
+  const names = group.members.map((id) => contactById(id)?.name).filter(Boolean);
+  const current = S.people.group?.id === group.id ? ` aria-current="true"` : "";
+  return `<button class="contact-row" data-action="group-open" data-id="${esc(group.id)}"${current}>
+    <span class="tile">${icon("people", 15, 1.3)}</span>
+    <span class="names"><span>${esc(group.name)}</span><span style="font-family:inherit">${esc(names.length ? names.join(", ") : "No members")}</span></span>
+    <span class="caption-text">${plural(names.length, "person", "people")}</span>
+  </button>`;
+}
+
+function checkRow(action, kind, id, checked, label, extra = "") {
+  return `<button class="pick-row" role="checkbox" aria-checked="${checked}" data-action="${action}" data-kind="${kind}" data-id="${esc(id)}">
+    <span class="box">${checked ? icon("check", 10, 2.6) : ""}</span>
+    <span class="grow">${label}</span>${extra}
+  </button>`;
+}
+
+function renderPeople() {
+  const p = S.people;
+  const me = S.settings.identity;
+  if (p.invite && p.invite.fingerprint !== me?.fingerprint) { p.invite = null; p.inviteState = "idle"; }
+  setSeg("people-tab", p.tab);
+  for (const tab of ["contacts", "groups", "invite", "inbox"]) show($(`people-${tab}`), p.tab === tab);
+  show($("people-problem"), Boolean(p.problem || p.error));
+  $("people-problem-text").textContent = p.problem
+    ? `${p.problem}. Contacts can’t be changed until the file is fixed or moved away.`
+    : p.error;
+
+  // Contacts
+  show($("invite-error"), false);
+  show($("contacts-empty"), p.contacts.length === 0);
+  setHtml($("contact-list"), p.contacts.map(contactRow).join(""));
+  const contact = p.selected ? contactById(p.selected) : null;
+  show($("contact-detail"), Boolean(contact));
+  if (contact) {
+    $("cd-name").textContent = contact.name;
+    setHtml($("cd-badge"), "");
+    $("cd-badge").className = `badge${verified(contact) ? " good" : ""}`;
+    $("cd-badge").textContent = contact.verification === "in_person" ? "Verified in person" : verified(contact) ? `Verified ${dateText(contact.verified_at)}` : "Not verified";
+    const via = { link: "an invite link", file: "a public file", code: "a scanned code", signature: "a signed video" }[contact.added_via] ?? "an invite";
+    const sent = contact.local_name ? ` · Calls themselves ${contact.name_sent}` : "";
+    $("cd-sent").textContent = `${contact.fingerprint}${sent} · Added ${dateText(contact.added_at)} from ${via}`;
+    show($("cd-compare"), p.comparing);
+    setHtml($("cd-groups"), fingerprintGroups(contact.fingerprint).map((g) => `<span>${esc(g)}</span>`).join(""));
+    show($("cd-mismatch"), Boolean(p.mismatch));
+    $("cd-mismatch-text").textContent = p.mismatch;
+    show($("cd-compare-start"), !p.comparing);
+    $("cd-compare-start").textContent = verified(contact) ? "Compare Again" : "Compare Fingerprints";
+    show($("cd-unverify"), verified(contact) && !p.comparing);
+    show($("cd-remove"), !p.confirmRemove);
+    show($("cd-remove-yes"), p.confirmRemove);
+  }
+
+  // Groups
+  show($("groups-empty"), p.groups.length === 0 && !p.group);
+  setHtml($("group-list"), p.groups.map(groupRow).join(""));
+  const g = p.group;
+  show($("group-editor"), Boolean(g));
+  show($("group-new-row"), !g);
+  if (g) {
+    show($("ge-delete"), Boolean(g.id));
+    $("ge-delete").textContent = g.confirmDelete ? "Delete This Group" : "Delete Group…";
+    $("ge-delete").classList.toggle("danger", g.confirmDelete);
+    setHtml($("ge-members"), p.contacts.length
+      ? p.contacts.map((c) => checkRow("ge-toggle", "contact", c.id, g.members.includes(c.id), esc(c.name), verified(c) ? "" : `<span class="caption-text">Not verified</span>`)).join("")
+      : `<span class="hint">Add contacts first, then put them in groups.</span>`);
+    $("ge-save").disabled = !$("ge-name").value.trim();
+  }
+
+  // My Invite
+  const state = !me ? "none" : p.invite ? "have" : p.inviteState === "locked" ? "locked" : "loading";
+  show($("invite-none"), state === "none");
+  show($("invite-locked"), state === "locked");
+  show($("invite-have"), state === "have");
+  show($("invite-mine-error"), Boolean(p.inviteMineError));
+  $("invite-mine-error-text").textContent = p.inviteMineError;
+  if (p.invite) {
+    $("invite-name").textContent = p.invite.name;
+    $("invite-fp").textContent = p.invite.fingerprint;
+    if ($("invite-link").value !== p.invite.link) $("invite-link").value = p.invite.link;
+    $("invite-copied").textContent = p.copied;
+  }
+  if (p.tab === "invite" && p.invite && S.page === "settings") startQr(); else stopQr();
+  if (p.tab === "invite" && me && !p.invite && p.inviteState === "idle") loadInvite();
+}
+
+async function openPeopleTab(tab) {
+  S.people.tab = tab;
+  S.people.error = "";
+  render();
+}
+
+function closeContact() {
+  Object.assign(S.people, { selected: null, comparing: false, mismatch: "", confirmRemove: false });
+}
+
+async function loadInvite({ unlock = false } = {}) {
+  const p = S.people;
+  p.inviteState = "loading";
+  p.inviteMineError = "";
+  try {
+    p.invite = unlock ? await withIdentity(() => invoke("my_invite")) : await invoke("my_invite");
+    p.inviteState = "idle";
+  } catch (error) {
+    if (error === CANCELLED || error?.code === "identity_locked") p.inviteState = "locked";
+    else { p.inviteState = "error"; p.inviteMineError = peopleError(error); }
+  }
+  render();
+  return p.invite;
+}
+
+// The invite code: its parts shown in a loop, four a second. A phone reads
+// them in any order and puts them back together.
+let qrTimer = null, qrFrame = 0;
+function drawQr() {
+  const frames = S.people.invite?.frames ?? [];
+  if (!frames.length) return;
+  const frame = frames[qrFrame % frames.length];
+  qrFrame++;
+  const canvas = $("invite-qr");
+  const quiet = 4, scale = 4;
+  const side = (frame.size + quiet * 2) * scale;
+  if (canvas.width !== side) { canvas.width = side; canvas.height = side; }
+  const ctx = canvas.getContext("2d");
+  ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, side, side);
+  ctx.fillStyle = "#000";
+  for (let y = 0; y < frame.size; y++) {
+    for (let x = 0; x < frame.size; x++) {
+      if (frame.modules.charCodeAt(y * frame.size + x) === 49) ctx.fillRect((x + quiet) * scale, (y + quiet) * scale, scale, scale);
+    }
+  }
+  $("invite-frame").textContent = frames.length > 1 ? `Part ${(qrFrame - 1) % frames.length + 1} of ${frames.length}` : "";
+}
+function startQr() {
+  if (qrTimer) return;
+  qrFrame = 0;
+  drawQr();
+  const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  qrTimer = setInterval(drawQr, reduce ? 1000 : 250);
+}
+function stopQr() { if (qrTimer) { clearInterval(qrTimer); qrTimer = null; } }
+
+async function copyText(text, textarea) {
+  try { await navigator.clipboard.writeText(text); return true; }
+  catch {
+    if (!textarea) return false;
+    textarea.focus(); textarea.select();
+    try { return document.execCommand("copy"); } catch { return false; }
+  }
+}
+
+async function copyMyInvite() {
+  const invite = S.people.invite ?? await loadInvite({ unlock: true });
+  if (!invite) return false;
+  render();
+  const ok = await copyText(invite.link, $("invite-link"));
+  S.people.copied = ok ? "Copied." : "Select the link and copy it.";
+  render();
+  setTimeout(() => { S.people.copied = ""; render(); }, 2500);
+  return ok;
+}
+
+// The add sheet
+function openAddDialog(check) {
+  S.people.add = { check, error: "", added: false };
+  render();
+  const first = $("add-actions").querySelector(".btn.primary") ?? $("add-actions").querySelector(".btn");
+  first?.focus();
+}
+function closeAddDialog() { S.people.add = null; render(); }
+
+function renderAddDialog() {
+  const a = S.people.add;
+  show($("add-dialog"), Boolean(a));
+  if (!a) return;
+  const c = a.check;
+  const old = c.existing;
+  let title, body, buttons;
+  if (a.added) {
+    title = `${c.name} is in your contacts`;
+    body = "They can add you too: send them your invite link. Compare fingerprints with them to mark them Verified.";
+    buttons = `<button class="btn" data-action="add-close">Done</button><button class="btn primary" data-action="add-copy-mine">Copy My Invite Link</button>`;
+  } else if (c.status === "self") {
+    title = "This is your own invite";
+    body = "Send it to other people so they can add you.";
+    buttons = `<button class="btn primary" data-action="add-close">OK</button>`;
+  } else if (c.status === "known") {
+    title = `${old?.name ?? c.name} is already in your contacts`;
+    body = "These are the same keys you have. Nothing changed.";
+    buttons = `<button class="btn primary" data-action="add-close">OK</button>`;
+  } else if (c.status === "key_changed") {
+    title = `${old?.name ?? c.name} has new keys?`;
+    body = `This invite has the name ${c.name} but different keys from the ones you have. If they didn’t tell you they made a new identity, ask them first: someone else could be using their name. Replacing sets them back to Not verified.`;
+    buttons = `<button class="btn" data-action="add-confirm" data-how="new">Add as New</button><button class="btn" data-action="add-confirm" data-how="replace">Replace Keys</button><button class="btn primary" data-action="add-close">Keep Old Keys</button>`;
+  } else {
+    title = `Add ${c.name} to Contacts?`;
+    body = "Not verified yet. Anyone can pick any name, so compare this fingerprint with them, in person or on a call, to mark them Verified.";
+    buttons = `<button class="btn" data-action="add-close">Cancel</button><button class="btn primary" data-action="add-confirm" data-how="new">Add to Contacts</button>`;
+  }
+  $("add-title").textContent = title;
+  $("add-fp").textContent = c.fingerprint;
+  $("add-body").textContent = body;
+  setHtml($("add-actions"), buttons);
+  show($("add-error"), Boolean(a.error));
+  $("add-error-text").textContent = a.error;
+}
+
+// The people lock on Encode: contacts and groups to lock the video for.
+function pickedPeople() {
+  const e = S.enc;
+  const ids = new Set(e.pickContacts);
+  for (const id of e.pickGroups) for (const member of S.people.groups.find((g) => g.id === id)?.members ?? []) ids.add(member);
+  return [...ids].map(contactById).filter(Boolean);
+}
+
+function renderPicker(people) {
+  const e = S.enc;
+  const p = S.people;
+  if (!people) return;
+  const rows = [
+    ...p.groups.map((g) => checkRow("pick-toggle", "group", g.id, e.pickGroups.includes(g.id),
+      `${icon("people", 13, 1.3)} ${esc(g.name)}`, `<span class="caption-text">${plural(g.members.length, "person", "people")}</span>`)),
+    ...p.contacts.map((c) => checkRow("pick-toggle", "contact", c.id, e.pickContacts.includes(c.id),
+      esc(c.name), verified(c) ? `<span class="badge good">Verified</span>` : `<span class="caption-text">Not verified</span>`)),
+  ];
+  show($("pick-box"), true);
+  show($("pick-empty"), rows.length === 0);
+  setHtml($("pick-list"), rows.join(""));
+  const picked = pickedPeople();
+  $("pick-count").textContent = picked.length ? plural(picked.length, "person", "people") + " chosen" : "";
+  const unsure = picked.filter((c) => !verified(c)).map((c) => c.name);
+  show($("pick-unverified"), unsure.length > 0);
+  $("pick-unverified-text").textContent = unsure.length
+    ? `Not verified yet: ${unsure.join(", ")}. If an invite was faked, the wrong person could open this video. Compare fingerprints in Settings › People to be sure.`
+    : "";
+}
+
+// The signer of a restored video, compared with your contacts.
+async function loadSigner(publicText) {
+  try {
+    S.dec.signer = { ...(await invoke("signer_status", { public: publicText })), public: publicText };
+  } catch { S.dec.signer = null; }
+  render();
+}
+
+function renderSigner() {
+  const s = S.dec.signer;
+  show($("signer-status"), Boolean(s && !s.own));
+  if (!s || s.own) return;
+  const b = $("signer-badge");
+  b.className = `badge${s.status === "verified" ? " good" : s.status === "contact" ? " warn" : ""}`;
+  b.textContent = s.status === "verified" ? "Verified contact" : s.status === "contact" ? "Contact, not verified" : "Not in your contacts";
+  $("signer-line").textContent = s.status === "unknown"
+    ? (s.dismissed ? "" : "Add them to see their name next time they sign a video.")
+    : `Same keys as your contact ${s.contact_name ?? ""}.`;
+  show($("signer-actions"), s.status === "unknown" && !s.dismissed);
+}
+
+const PEOPLE_ACTIONS = {
+  "invite-check": async () => {
+    const text = $("invite-paste").value.trim();
+    if (!text) { $("invite-paste").focus(); return; }
+    try {
+      openAddDialog(await invoke("check_invite", { text }));
+      S.people.error = "";
+    } catch (error) { S.people.error = peopleError(error); render(); }
+  },
+  "invite-file": async () => {
+    try {
+      const check = await invoke("check_invite_file");
+      if (check) openAddDialog(check);
+      S.people.error = "";
+    } catch (error) { S.people.error = peopleError(error); }
+    render();
+  },
+  "add-close": () => closeAddDialog(),
+  "add-confirm": async (button) => {
+    const a = S.people.add;
+    if (!a) return;
+    const how = button.dataset.how;
+    const ok = await peopleChange("add_contact", {
+      text: a.check.text, via: a.check.via, how,
+      existing: how === "replace" ? a.check.existing?.id ?? null : null,
+    }, (text) => { a.error = text; });
+    if (ok) {
+      $("invite-paste").value = "";
+      a.added = true;
+      if (how === "replace") { closeAddDialog(); S.people.selected = a.check.existing?.id ?? null; }
+      render();
+      $("add-actions")?.querySelector(".btn.primary")?.focus();
+    }
+  },
+  "add-copy-mine": async () => {
+    const ok = await copyMyInvite();
+    if (ok) closeAddDialog();
+    else if (S.people.add) { S.people.add.error = S.people.inviteMineError || "Your invite link could not be copied. Open My Invite to copy it."; render(); }
+  },
+  "contact-open": (button) => {
+    const p = S.people;
+    if (p.selected === button.dataset.id) { closeContact(); render(); return; }
+    closeContact();
+    p.selected = button.dataset.id;
+    $("cd-rename").value = contactById(p.selected)?.local_name ?? "";
+    render();
+  },
+  "contact-close": () => { closeContact(); render(); },
+  "contact-rename": async () => {
+    const id = S.people.selected;
+    if (id) await peopleChange("rename_contact", { id, name: $("cd-rename").value.trim() });
+  },
+  "compare-start": () => { Object.assign(S.people, { comparing: true, mismatch: "" }); render(); },
+  "compare-yes": async () => {
+    const id = S.people.selected;
+    if (id && await peopleChange("mark_compared", { id })) { S.people.comparing = false; render(); }
+  },
+  "compare-no": async () => {
+    const p = S.people;
+    const contact = contactById(p.selected);
+    if (!contact) return;
+    if (verified(contact)) await peopleChange("mark_not_verified", { id: contact.id });
+    p.comparing = false;
+    p.mismatch = `Don’t lock videos for these keys yet. Someone may have sent an invite with ${contact.name}’s name. Ask ${contact.name} for their invite again, in person if you can, then remove this contact.`;
+    render();
+  },
+  "contact-unverify": async () => { const id = S.people.selected; if (id) await peopleChange("mark_not_verified", { id }); },
+  "contact-remove": () => { S.people.confirmRemove = true; render(); },
+  "contact-remove-yes": async () => {
+    const id = S.people.selected;
+    if (id && await peopleChange("remove_contact", { id })) { closeContact(); render(); }
+  },
+  "group-new": () => {
+    S.people.group = { id: null, members: [], confirmDelete: false };
+    $("ge-name").value = "";
+    render();
+    $("ge-name").focus();
+  },
+  "group-open": (button) => {
+    const group = S.people.groups.find((g) => g.id === button.dataset.id);
+    if (!group) return;
+    if (S.people.group?.id === group.id) { S.people.group = null; render(); return; }
+    S.people.group = { id: group.id, members: [...group.members], confirmDelete: false };
+    $("ge-name").value = group.name;
+    render();
+  },
+  "ge-toggle": (button) => {
+    const g = S.people.group;
+    if (!g) return;
+    const id = button.dataset.id;
+    g.members = g.members.includes(id) ? g.members.filter((m) => m !== id) : [...g.members, id];
+    render();
+  },
+  "group-cancel": () => { S.people.group = null; S.people.error = ""; render(); },
+  "group-save": async () => {
+    const g = S.people.group;
+    const name = $("ge-name").value.trim();
+    if (!g || !name) return;
+    const ok = g.id
+      ? await peopleChange("update_group", { id: g.id, name, members: g.members })
+      : await peopleChange("create_group", { name, members: g.members });
+    if (ok) { S.people.group = null; render(); }
+  },
+  "group-delete": async () => {
+    const g = S.people.group;
+    if (!g?.id) return;
+    if (!g.confirmDelete) { g.confirmDelete = true; render(); return; }
+    if (await peopleChange("delete_group", { id: g.id })) { S.people.group = null; render(); }
+  },
+  "invite-unlock": () => loadInvite({ unlock: true }),
+  "invite-copy": () => copyMyInvite(),
+  "pick-toggle": (button) => {
+    const e = S.enc;
+    const key = button.dataset.kind === "group" ? "pickGroups" : "pickContacts";
+    const id = button.dataset.id;
+    e[key] = e[key].includes(id) ? e[key].filter((x) => x !== id) : [...e[key], id];
+    render();
+  },
+  "signer-add": async () => {
+    const s = S.dec.signer;
+    if (s && await peopleChange("add_signer", { public: s.public })) await loadSigner(s.public);
+  },
+  "signer-not-now": async () => {
+    const s = S.dec.signer;
+    if (s && await peopleChange("dismiss_signer", { public: s.public })) await loadSigner(s.public);
+  },
+};
+Object.assign(ACTIONS, PEOPLE_ACTIONS);
+
 // -------------------------------------------------------------------- wiring
 
 function wire() {
@@ -1624,6 +2099,10 @@ function wire() {
   document.addEventListener("keydown", async (event) => {
     if (S.pass) {
       if (event.key === "Escape" && !S.pass.busy) { event.preventDefault(); closePassDialog(false); }
+      return;
+    }
+    if (S.people.add) {
+      if (event.key === "Escape") { event.preventDefault(); closeAddDialog(); }
       return;
     }
     if (S.dialog) {
@@ -1660,6 +2139,11 @@ function wire() {
   $("confirm").addEventListener("keydown", (event) => { if (event.key === "Enter") startEncode(); });
   $("dec-password").addEventListener("input", () => { S.dec.unlockError = ""; render(); });
   $("dec-password").addEventListener("keydown", (event) => { if (event.key === "Enter") startDecode(); });
+  $("invite-paste").addEventListener("input", () => { if (S.people.error) { S.people.error = ""; render(); } });
+  $("invite-paste").addEventListener("keydown", (event) => { if (event.key === "Enter") ACTIONS["invite-check"](); });
+  $("cd-rename").addEventListener("keydown", (event) => { if (event.key === "Enter") ACTIONS["contact-rename"](); });
+  $("ge-name").addEventListener("input", () => render());
+  $("ge-name").addEventListener("keydown", (event) => { if (event.key === "Enter") ACTIONS["group-save"](); });
   $("yt-link").addEventListener("input", () => ytInput());
   $("yt-link").addEventListener("paste", () => setTimeout(() => ytInput(true)));
   $("yt-link").addEventListener("keydown", (event) => {
@@ -1711,6 +2195,7 @@ async function pickSegment(name, value) {
     case "cell": S.enc.cell = number(value); S.enc.dest = "custom"; S.enc.fps = null; break;
     case "parity": S.enc.parity = number(value); S.enc.dest = "custom"; S.enc.fps = null; break;
     case "lock-kind": S.enc.lockKind = value; render(); return;
+    case "people-tab": return openPeopleTab(value);
     case "appearance": return saveSettings({ appearance: value });
     case "material": return saveSettings({ material: value });
     case "default-resolution": return saveSettings({ resolution: value });
@@ -1749,6 +2234,7 @@ async function main() {
   S.revealLabel = startup.reveal_label;
   S.settings = startup.settings;
   S.history = startup.history;
+  setPeople(await invoke("people"));
   if (!startup.settings.setup_done) S.wizard = newWizard();
   all(".reveal-label").forEach((button) => { button.textContent = startup.reveal_label; });
   $("install-hint").textContent = startup.install_hint;

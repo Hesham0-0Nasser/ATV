@@ -24,6 +24,8 @@ ctrlc = "3.5.2"
 directories = "6.0.0"
 getrandom = "0.4.3"
 hkdf = "0.13.0"
+# The animated invite code in the desktop app (social v1).
+qrcode = { version = "0.15.0", default-features = false }
 reed-solomon = "0.2.1"
 rpassword = "7.5.5"
 serde = { version = "1.0.229", features = ["derive"] }

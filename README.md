@@ -27,6 +27,7 @@
 - **Where is this video going?** Pick *Keep as a file*, *WhatsApp from a phone* or *YouTube* and ATV chooses the settings that were tested to work there. *Custom* lets you choose everything yourself.
 - **Encryption.** XChaCha20-Poly1305 with a key from a password (Argon2id), a key file, or both. An encrypted video looks like random static; without the secret it cannot be turned back into files. Passwords that are easy to guess are refused unless a key file is used too.
 - **Lock for people, and sign.** Create an identity, share its public file, and others can lock a video so that only you can open it, with no password to send. Videos can also carry your signature, kept inside the encryption. Both use post-quantum algorithms (ML-KEM-1024 and ML-DSA-87) together with X25519 and Ed25519, so they hold unless both are broken. The post-quantum libraries have not been independently audited yet. An identity file has no password: keep it private.
+- **Contacts and groups.** Add people from their invite link or code, mark them Verified once you have compared fingerprints, and lock a video for a whole group in one step. Contacts stay on your computer; a video never says who it is locked for.
 - **Compression.** zstd with long-distance matching, so data repeated within 512 MB, such as copies of a file in different folders, is stored once. ATV measures the real size before you start.
 - **Restore from YouTube links.** Paste a link on the Decode screen; ATV downloads the best copy and restores it.
 - **Live preview, progress and history**, light and dark, the system accent colour.
@@ -74,6 +75,7 @@ atv info video.mkv
 atv keygen my.atvkey
 atv identity new me.atvid --name "Your Name" --passphrase   # your identity, locked with a passphrase
 atv identity export me.atvid me.atvpub                 # the public file to share
+atv identity invite me.atvid                           # your invite link, for Contacts in the app
 atv encode <input> -o v.mkv --to friend.atvpub --sign me.atvid   # lock for a friend, signed
 atv decode v.mkv -o restored --identity me.atvid
 ```
