@@ -209,6 +209,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "atv-wasm"
+version = "0.2.0"
+dependencies = [
+ "atv-core",
+ "chacha20poly1305",
+ "sha2 0.11.1",
+]
+
+[[package]]
 name = "autocfg"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

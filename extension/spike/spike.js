@@ -25,6 +25,9 @@
     busySkipped: 0,
     inFlight: 0,
     startedAt: 0,
+    // When set (test page only), every read frame's cell values are kept,
+    // by video frame number, for the WebAssembly check (step 2).
+    capture: null,
   };
 
   // ---------- panel ----------
@@ -213,6 +216,7 @@
         rec.offset = best.off;
       }
     }
+    if (state.capture && rec.offset !== undefined) state.capture.set(rec.frame + rec.offset, conf);
     state.records.push(rec);
   }
 

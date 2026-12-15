@@ -84,3 +84,38 @@ Findings for the design:
 - **Callbacks get skipped when the page is busy**, even when the player drops nothing. Keep the main thread to the GPU dispatch only, and rely on the per-segment parity group; a 4-frame gap in one group was seen.
 
 Not measured yet: other computers (a dedicated GPU, a weaker laptop), Firefox and Edge, YouTube's VP9 copies (not made yet when tested), long videos, and 720p inside the YouTube page.
+
+## Step 2: the decoder in WebAssembly (16 Dec 2026)
+
+`atv-core` builds for `wasm32-unknown-unknown` without its `native` feature (spec 11.1), and `crates/atv-wasm` wraps `atv_core::live` in plain exports. Release build: 537 KB, no imports (515 KB with SIMD). It runs in a Worker (`extension/spike/wasm-worker.js`, test page `wasm-test.html`).
+
+**Same output as native.** YouTube's most damaged copy, L30 720p H.264 (itag 136), was stepped through frame by frame on the local page and every frame read with the GPU reader (WebGPU, bilinear sampling at 720p: 0.018% wrong bits on average, 0.046% worst; 6 of 885 tags failed their CRC without repair). The cell values of all 59 groups were saved and repaired:
+
+| Build | Groups repaired | SHA-256 of all 59 repaired blocks | Time per group |
+|---|---|---|---|
+| Native (release, `examples/recover_dump.rs`) | 59 of 59, all equal to the original | `6df18329…de990570` | 127-132 ms |
+| WebAssembly in a Worker (Chrome 159) | 59 of 59 | `6df18329…de990570` (identical) | 308 ms |
+| WebAssembly with SIMD | 59 of 59 | identical | 302 ms |
+
+So LDPC repairs from the browser's own confidence values, sampled straight from the 720p frame, not only from ATV's native Lanczos rescale. Each group repaired 225-342 bytes. A clean group (as YouTube's 1080p stream gives) costs natively 36 ms against about 130 ms for this damaged one; WebAssembly is about 2.4 times slower than native.
+
+**What the tiers need** (one group is 205,540 bytes at 1080p 4 x 4 strong; each 2-second segment adds one parity group to its data groups, 3 + 1 at 30 fps, 7 + 1 at 60 fps):
+
+| Tier | Groups to repair per second of video | Worker time per second, at 308 ms a group (damaged 720p worst case) | Workers needed |
+|---|---|---|---|
+| Standard (30 fps) | 2 | 0.62 s | 1 |
+| High (60 fps) | 4 | 1.23 s | 2 |
+
+(The parity group only needs repairing when a data group failed, so it is not counted.) Clean 1080p groups should cost about a third of this (estimate, from the native ratio). SIMD does not speed up the LDPC decoder as written (it was not written for SIMD).
+
+**Crypto in WebAssembly** (one Worker, Intel i7-13650HX laptop):
+
+| Step | Plain | SIMD | Needed |
+|---|---|---|---|
+| Argon2id, 64 MiB, 3 passes, 4 lanes on one thread | 580 ms | 589 ms | once per password video |
+| ML-DSA-87 + Ed25519 signature check | 4.5 ms | 3.9 ms | once per video (the Merkle root) |
+| XChaCha20-Poly1305 open | 96 MB/s | 103 MB/s | 0.41 MB/s (Standard), 0.82 MB/s (High) |
+| XChaCha20-Poly1305 seal | 58 MB/s | 103 MB/s | (encoding only) |
+| SHA-256 (Merkle checks) | 70 MB/s | 82 MB/s | same as above |
+
+Everything except the LDPC repair is far faster than needed. The LDPC repair is the part to watch: one Worker keeps up with Standard, High needs two, on this laptop. Weaker computers are not measured.

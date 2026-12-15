@@ -12,12 +12,12 @@ use sha2::{Digest, Sha256};
 
 use crate::error::AtvError;
 
+pub(crate) use super::MAX_PIECE_SIZE;
+
 /// Tar bytes in each piece. A constant so the size check can change it in
 /// one place; the decoder takes the value from the file list, within
 /// [`MAX_PIECE_SIZE`].
 pub(crate) const PIECE_SIZE: u32 = 4 * 1024 * 1024;
-/// The largest piece a reader accepts, which bounds its memory.
-pub(crate) const MAX_PIECE_SIZE: u32 = 16 * 1024 * 1024;
 
 const FRAME_MAGIC: u32 = 0xFD2F_B528;
 /// The seek table's skippable frame (zstd seekable format).

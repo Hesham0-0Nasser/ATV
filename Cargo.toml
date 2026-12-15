@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/atv-core", "crates/atv-cli", "crates/atv-gui"]
+members = ["crates/atv-core", "crates/atv-cli", "crates/atv-gui", "crates/atv-wasm"]
 
 [workspace.package]
 version = "0.2.0"

@@ -61,6 +61,7 @@ pub struct PasswordStrength {
 /// Judge a password with zxcvbn, which knows common passwords, words, names,
 /// dates, keyboard patterns and substitutions. Only the first 100 characters
 /// are looked at.
+#[cfg(feature = "native")]
 pub fn password_strength(password: &str) -> PasswordStrength {
     let entropy = zxcvbn::zxcvbn(password, &[]);
     let score = entropy.score() as u8;
@@ -71,6 +72,18 @@ pub fn password_strength(password: &str) -> PasswordStrength {
             .feedback()
             .and_then(|feedback| feedback.warning())
             .map(|warning| warning.to_string()),
+    }
+}
+
+/// Without "native" (the WebAssembly build) zxcvbn is left out: it pulls in
+/// browser glue code. Live decode never judges a password, so every password
+/// counts as too weak here, and nothing that needs a strong one can be made.
+#[cfg(not(feature = "native"))]
+pub fn password_strength(_password: &str) -> PasswordStrength {
+    PasswordStrength {
+        score: 0,
+        enough: false,
+        warning: Some("password strength is not checked in this build".to_string()),
     }
 }
 

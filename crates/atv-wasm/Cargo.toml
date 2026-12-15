@@ -1,0 +1,24 @@
+[package]
+name = "atv-wasm"
+description = "ATV live decode core for WebAssembly: a thin C-style wrapper around atv-core::live (build plan step 2)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+# cdylib: the .wasm the extension loads; rlib: native tests call the same code.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+atv-core = { workspace = true, default-features = false }
+chacha20poly1305.workspace = true
+sha2.workspace = true
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"

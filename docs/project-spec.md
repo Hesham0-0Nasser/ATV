@@ -907,6 +907,12 @@ Current versions on crates.io when this was written. Check for newer ones, and r
 
 Note on `reed-solomon`: it corrects errors at unknown positions, which is what Robust mode needs. `reed-solomon-erasure` and `reed-solomon-simd` only rebuild pieces already known to be missing, so they do not fit. The crate is old and not fast; Robust data rates are low, so it should be enough, but measure it and replace or rewrite it if it becomes the bottleneck.
 
+### 11.1 The WebAssembly build (live decode, 16 Dec 2026)
+
+`atv-core` has one Cargo feature, `native`, on by default. It brings in the crates that cannot build for WebAssembly or need browser glue: `zstd` (C code), `ureq` (through `ring`, C code), `zip` and `zxcvbn` (which pulls in `wasm-bindgen` on WebAssembly). With `--no-default-features` the crate builds for `wasm32-unknown-unknown` without the whole-video encoder and decoder, file lists, the damage lab, the tool manager and downloads; `password_strength` then rates every password too weak. `.cargo/config.toml` sets getrandom's `unsupported` backend for that target, so any request for random bytes fails with an error instead of returning weak ones; decoding needs none.
+
+`atv_core::live` holds what the browser extension needs from the core and compiles in both builds: `GroupReader` (repair one group of 15 format 3 Robust frames from cell confidences, and read a frame's tag), `argon2id_key` (ATV's Argon2id settings), `verify_signature`, and `sign_with_secret` (deterministic test signatures). `crates/atv-wasm` wraps it in plain C-style exports (`atv_alloc`, `atv_group_recover`, `atv_read_tag`, `atv_argon2id`, `atv_seal`, `atv_open`, `atv_sha256`, `atv_verify`, …), with no `wasm-bindgen`: the module has no imports at all. Build: `cargo build -p atv-wasm --release --target wasm32-unknown-unknown`. Measurements are in `docs/live-decode-measurements.md`.
+
 ## 12. Testing
 
 Unit tests in `atv-core`:
