@@ -91,6 +91,12 @@ enum IdentityCommand {
         /// Where to write the public file (for example me.atvpub)
         output: PathBuf,
     },
+    /// Print your invite link: your name and public keys in one link that
+    /// people paste into ATV's Contacts. Safe to share, like the .atvpub file
+    Invite {
+        /// Your identity file (.atvid) or a public file (.atvpub)
+        path: PathBuf,
+    },
     /// Show the name and fingerprint of an identity file (.atvid or .atvpub)
     Show {
         /// The file to look at
@@ -327,6 +333,19 @@ fn identity(action: IdentityCommand) -> Result<(), AtvError> {
             println!("  fingerprint {}", public.fingerprint());
             println!(
                 "Send this file to people who want to lock videos for you. It is safe to share."
+            );
+            Ok(())
+        }
+        IdentityCommand::Invite { path } => {
+            let public = match atv_core::read_public_identity(&path) {
+                Ok(public) => public,
+                Err(_) => open_identity(&path)?.public()?,
+            };
+            let invite = atv_core::Invite::new(&public);
+            println!("{}", invite.link(atv_core::APP_LINK_BASE));
+            eprintln!("  {} · {}", invite.name(), invite.fingerprint());
+            eprintln!(
+                "Send this link to people who want to add you. It holds only public keys. Some chat apps cut long links: send the .atvpub file too."
             );
             Ok(())
         }

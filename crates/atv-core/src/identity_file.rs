@@ -589,7 +589,7 @@ fn write_private_new(path: &Path, text: &str, what: &str) -> Result<(), AtvError
 
 /// Replace the file at `path` with `text` in one step: write a new private
 /// file beside it, then rename it over the old one.
-fn replace_private(path: &Path, text: &str) -> Result<(), AtvError> {
+pub(crate) fn replace_private(path: &Path, text: &str) -> Result<(), AtvError> {
     let folder = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
