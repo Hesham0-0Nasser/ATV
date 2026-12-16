@@ -316,6 +316,49 @@
         if (msg.layout) { state.layoutName = msg.layout; setSelect("layout", msg.layout); }
         if (msg.fps) { state.fps = msg.fps; setSelect("fps", msg.fps); }
         if (msg.prefer) { state.prefer = msg.prefer; setSelect("prefer", msg.prefer); }
+      } else if (msg.cmd === "probe") {
+        // Step 4 check: can a content script run the decoder in a Worker,
+        // run WebAssembly, and play its own Media Source video on YouTube?
+        const probe = {};
+        const wasmBytes = async () => (await fetch(chrome.runtime.getURL("refs/atv.wasm"))).arrayBuffer();
+        try {
+          const code = "onmessage=async e=>{try{const m=await WebAssembly.instantiate(e.data,{});postMessage('wasm ok, '+Object.keys(m.instance.exports).length+' exports')}catch(x){postMessage('wasm failed: '+x)}}";
+          const worker = new Worker(URL.createObjectURL(new Blob([code], { type: "text/javascript" })));
+          const bytes = await wasmBytes();
+          probe.blobWorker = await new Promise((resolve) => {
+            worker.onmessage = (e) => resolve(e.data);
+            worker.onerror = (e) => resolve(`worker error: ${e.message || "blocked"}`);
+            worker.postMessage(bytes, [bytes]);
+            setTimeout(() => resolve("no answer in 5 s"), 5000);
+          });
+          worker.terminate();
+        } catch (error) {
+          probe.blobWorker = `failed: ${error}`;
+        }
+        try {
+          const m = await WebAssembly.instantiate(await wasmBytes(), {});
+          probe.wasmInContentScript = `ok, ${Object.keys(m.instance.exports).length} exports`;
+        } catch (error) {
+          probe.wasmInContentScript = `failed: ${error}`;
+        }
+        try {
+          const codecs = 'video/mp4; codecs="av01.0.05M.08, opus"';
+          probe.mseType = MediaSource.isTypeSupported(codecs);
+          const ms = new MediaSource();
+          const v = document.createElement("video");
+          v.src = URL.createObjectURL(ms);
+          await new Promise((resolve, reject) => {
+            ms.addEventListener("sourceopen", resolve, { once: true });
+            setTimeout(() => reject(new Error("sourceopen did not fire")), 5000);
+          });
+          ms.addSourceBuffer(codecs);
+          probe.mse = "ok";
+        } catch (error) {
+          probe.mse = `failed: ${error}`;
+        }
+        result = { ok: true, probe };
+        window.postMessage({ atvSpikeReply: msg.atvSpike, result }, location.origin);
+        return;
       } else if (msg.cmd === "ref") {
         const name = String(msg.name).replace(/[^A-Za-z0-9._-]/g, "");
         const response = await fetch(chrome.runtime.getURL(`refs/${name}`));

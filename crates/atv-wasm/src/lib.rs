@@ -401,3 +401,256 @@ pub unsafe extern "C" fn atv_verify(
     };
     i32::from(atv_core::live::verify_signature(block, header, sha256).is_ok())
 }
+
+// ---------- live decode (spec 5.4d) ----------
+
+use atv_core::AtvError;
+use atv_core::live::LiveSession;
+use std::cell::RefCell;
+
+thread_local! {
+    /// The last variable-length answer ([`atv_result_ptr`], [`atv_result_len`]).
+    static RESULT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    /// Why the last session failed to open ([`atv_last_error`]).
+    static LAST_ERROR: RefCell<u32> = const { RefCell::new(0) };
+}
+
+fn set_result(bytes: Vec<u8>) -> i64 {
+    let len = bytes.len() as i64;
+    RESULT.with(|r| *r.borrow_mut() = bytes);
+    len
+}
+
+/// Where the last variable-length answer is (valid until the next call).
+#[unsafe(no_mangle)]
+pub extern "C" fn atv_result_ptr() -> *const u8 {
+    RESULT.with(|r| r.borrow().as_ptr())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn atv_result_len() -> usize {
+    RESULT.with(|r| r.borrow().len())
+}
+
+/// 1 wrong password or key, 2 not for you or no identity, 3 changed or
+/// not a live video, 4 the signature is not valid, 5 anything else.
+#[unsafe(no_mangle)]
+pub extern "C" fn atv_last_error() -> u32 {
+    LAST_ERROR.with(|e| *e.borrow())
+}
+
+fn error_code(error: &AtvError) -> u32 {
+    match error {
+        AtvError::WrongKey | AtvError::KeyRequired { .. } => 1,
+        AtvError::NotARecipient | AtvError::IdentityRequired => 2,
+        AtvError::Corrupt | AtvError::NotAtvVideo | AtvError::UnsupportedVersion { .. } => 3,
+        AtvError::BadSignature => 4,
+        _ => 5,
+    }
+}
+
+/// A live frame's tag: returns its data-frame index (or -1 when unreadable
+/// or not live) and writes 8 bytes to `out`: segment (u32 LE), kind, group,
+/// last-group flag, 0.
+///
+/// # Safety
+/// `soft` holds cells bytes, `out` 8 bytes; `reader` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn atv_read_live_tag(
+    reader: *const GroupReader,
+    soft: *const u8,
+    out: *mut u8,
+) -> i64 {
+    // SAFETY: as stated.
+    let Some(reader) = (unsafe { reader.as_ref() }) else {
+        return -1;
+    };
+    // SAFETY: as stated.
+    let (Some(soft), Some(out)) = (unsafe { slice(soft, reader.cells()) }, unsafe {
+        slice_mut(out, 8)
+    }) else {
+        return -1;
+    };
+    match reader.read_live_tag(soft) {
+        Some(tag) => {
+            out[..4].copy_from_slice(&tag.segment.to_le_bytes());
+            out[4] = tag.kind;
+            out[5] = tag.group;
+            out[6] = u8::from(tag.last_group);
+            out[7] = 0;
+            i64::from(tag.index)
+        }
+        None => -1,
+    }
+}
+
+/// Payload bytes of one live group.
+///
+/// # Safety
+/// `reader` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn atv_payload_len(reader: *const GroupReader) -> u32 {
+    // SAFETY: as stated.
+    unsafe { reader.as_ref() }.map_or(0, |r| r.payload_len() as u32)
+}
+
+/// Repair a live group (15 x cells bytes in `soft`, bit `f` of `present`
+/// for each frame read) and check its CRC; the payload goes to `out`
+/// (`atv_payload_len` bytes). 0 when it came back, -1 when it is lost.
+///
+/// # Safety
+/// See the module note; `reader` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn atv_recover_payload(
+    reader: *const GroupReader,
+    soft: *const u8,
+    present: u32,
+    out: *mut u8,
+) -> i32 {
+    // SAFETY: as stated.
+    let Some(reader) = (unsafe { reader.as_ref() }) else {
+        return -1;
+    };
+    let cells = reader.cells();
+    // SAFETY: as stated.
+    let (Some(soft), Some(out)) = (unsafe { slice(soft, cells * FRAMES_PER_GROUP) }, unsafe {
+        slice_mut(out, reader.payload_len())
+    }) else {
+        return -1;
+    };
+    let frames: Vec<Option<&[u8]>> = soft
+        .chunks_exact(cells)
+        .enumerate()
+        .map(|(f, frame)| (present & (1 << f) != 0).then_some(frame))
+        .collect();
+    match reader.recover_payload(&frames) {
+        Some(payload) => {
+            out.copy_from_slice(&payload);
+            0
+        }
+        None => -1,
+    }
+}
+
+/// Open a live video's lead-in (its data groups' payloads end to end) with
+/// a password. Null on failure; see [`atv_last_error`].
+///
+/// # Safety
+/// See the module note.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn atv_session_open_password(
+    lead_in: *const u8,
+    lead_in_len: usize,
+    password: *const u8,
+    password_len: usize,
+) -> *mut LiveSession {
+    // SAFETY: as stated.
+    let (Some(lead_in), Some(password)) = (unsafe { slice(lead_in, lead_in_len) }, unsafe {
+        slice(password, password_len)
+    }) else {
+        LAST_ERROR.with(|e| *e.borrow_mut() = 5);
+        return std::ptr::null_mut();
+    };
+    let Ok(password) = std::str::from_utf8(password) else {
+        LAST_ERROR.with(|e| *e.borrow_mut() = 1);
+        return std::ptr::null_mut();
+    };
+    match LiveSession::open_with_password(lead_in, password) {
+        Ok(session) => {
+            LAST_ERROR.with(|e| *e.borrow_mut() = 0);
+            Box::into_raw(Box::new(session))
+        }
+        Err(error) => {
+            LAST_ERROR.with(|e| *e.borrow_mut() = error_code(&error));
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// # Safety
+/// `session` must come from a session opener and not be freed twice.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn atv_session_free(session: *mut LiveSession) {
+    if !session.is_null() {
+        // SAFETY: as stated.
+        drop(unsafe { Box::from_raw(session) });
+    }
+}
+
+fn json_text(text: &str) -> String {
+    let mut out = String::from("\"");
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// What the session's lead-in says, as JSON in the result buffer.
+///
+/// # Safety
+/// `session` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn atv_session_info(session: *const LiveSession) -> i64 {
+    // SAFETY: as stated.
+    let Some(s) = (unsafe { session.as_ref() }) else {
+        return -1;
+    };
+    let signer = s.signer();
+    let json = format!(
+        "{{\"segments\":{},\"dataGroups\":{},\"leadInGroups\":{},\"fps\":{},\"durationMs\":{},\"width\":{},\"height\":{},\"videoCodec\":{},\"audioCodec\":{},\"signer\":{},\"fingerprint\":{}}}",
+        s.segment_count(),
+        s.data_groups(),
+        s.lead_in_groups(),
+        s.fps(),
+        s.duration_ms(),
+        s.width(),
+        s.height(),
+        json_text(s.video_codec()),
+        json_text(s.audio_codec()),
+        json_text(&signer.name),
+        json_text(&signer.fingerprint),
+    );
+    set_result(json.into_bytes())
+}
+
+/// The inner video's setup data, in the result buffer.
+///
+/// # Safety
+/// `session` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn atv_session_setup(session: *const LiveSession) -> i64 {
+    // SAFETY: as stated.
+    match unsafe { session.as_ref() } {
+        Some(s) => set_result(s.setup().to_vec()),
+        None => -1,
+    }
+}
+
+/// Check and open segment `s` from its data groups' payloads; the fragment
+/// goes to the result buffer. -1 when it fails (never play it).
+///
+/// # Safety
+/// See the module note; `session` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn atv_session_open_segment(
+    session: *const LiveSession,
+    segment: u32,
+    payload: *const u8,
+    len: usize,
+) -> i64 {
+    // SAFETY: as stated.
+    let (Some(s), Some(payload)) = (unsafe { session.as_ref() }, unsafe { slice(payload, len) })
+    else {
+        return -1;
+    };
+    match s.open_segment(segment, payload) {
+        Ok(fragment) => set_result(fragment),
+        Err(_) => -1,
+    }
+}

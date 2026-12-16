@@ -834,6 +834,60 @@ mod tests {
         assert_eq!(read.lost, vec![2]);
     }
 
+    /// The browser's path, through the public API only: tags place frames
+    /// in groups, groups are repaired, the lead-in opens a session, and
+    /// each segment is checked and opened.
+    #[test]
+    fn the_public_session_api_reads_a_live_video_like_the_extension() {
+        use crate::live::{self, GroupReader, LiveSession};
+        use std::collections::BTreeMap;
+        let made = make(3, None);
+        let reader = GroupReader::new(Resolution::P1080, Cell::C8, 64).unwrap();
+        let layout = made.grid.layout;
+        // Read every frame's cells, as the GPU reader would.
+        type Collected = (Vec<Option<Vec<u8>>>, Option<live::LiveFrameTag>);
+        let mut groups: BTreeMap<u32, Collected> = BTreeMap::new();
+        let mut bits = vec![0u8; layout.capacity()];
+        let mut soft = vec![0i8; layout.capacity() * 8];
+        for gray in &made.frames[2..] {
+            grid::read_soft(gray, layout, &mut bits, &mut soft);
+            let cells: Vec<u8> = soft.iter().map(|&v| v as u8).collect();
+            let tag = reader.read_live_tag(&cells).unwrap();
+            let entry = groups
+                .entry(tag.index / GROUP_FRAMES as u32)
+                .or_insert_with(|| (vec![None; GROUP_FRAMES], None));
+            entry.0[tag.index as usize % GROUP_FRAMES] = Some(cells);
+            entry.1 = Some(tag);
+        }
+        let mut lead = Vec::new();
+        let mut segments: BTreeMap<u32, Vec<Vec<u8>>> = BTreeMap::new();
+        for (frames, tag) in groups.values() {
+            let tag = tag.unwrap();
+            let views: Vec<Option<&[u8]>> = frames.iter().map(|f| f.as_deref()).collect();
+            let payload = reader.recover_payload(&views).unwrap();
+            match (tag.segment, tag.kind) {
+                (live::LEAD_IN_SEGMENT, live::KIND_LEAD_IN) => lead.extend_from_slice(&payload),
+                (s, live::KIND_DATA) => segments.entry(s).or_default().push(payload),
+                _ => {}
+            }
+        }
+        let session = LiveSession::open(&lead, None, Some(&made.reader)).unwrap();
+        assert_eq!(session.signer().name, "Maker");
+        assert_eq!(session.segment_count(), 3);
+        let mut out = session.setup().to_vec();
+        for (s, parts) in &segments {
+            let payload: Vec<u8> = parts.concat();
+            out.extend_from_slice(&session.open_segment(*s, &payload).unwrap());
+            // A segment presented under another number is refused.
+            assert!(session.open_segment(s + 1, &payload).is_err());
+        }
+        assert_eq!(out, made.expected);
+        assert!(matches!(
+            LiveSession::open_with_password(&lead, "not the way in"),
+            Err(AtvError::IdentityRequired)
+        ));
+    }
+
     #[test]
     fn someone_else_cannot_open_it() {
         let made = make(1, None);

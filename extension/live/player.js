@@ -1,0 +1,406 @@
+// ATV live: the player inside the extension's frame (spec 5.4d, build plan
+// step 4). It decides when to read, asks for the password, feeds the
+// decoder Worker, and plays the opened segments with Media Source, a few
+// seconds behind YouTube, which keeps reading ahead.
+"use strict";
+
+const $ = (id) => document.getElementById(id);
+const video = $("video");
+const worker = new Worker("worker.js");
+const NEEDED_HEIGHT = 1080; // every live tier is a 1080p ATV video
+const AHEAD_MAX = 8; // pause YouTube when it reads this far ahead (s)
+const AHEAD_RESUME = 5;
+const START_BUFFER = 1.5; // start or resume playing with this much buffered (s)
+const KEEP_BEHIND = 30; // seconds of played video kept in memory
+
+let port = null;
+let yt = null; // YouTube's last status
+let grid = null;
+let state = "idle"; // idle | locked | unlocking | buffering | playing | paused | ended
+let info = null;
+let base = 0; // YouTube time where segment 0 starts
+let mediaSource = null;
+let sourceBuffer = null;
+const queue = [];
+let wantPlaying = false; // the person's own play/pause choice
+let pausedYouTube = false;
+let resumeAt = null; // YouTube time to go back to after reading the lead-in
+const retried = new Set();
+let dismissed = false;
+
+worker.postMessage({ type: "init", wasm: chrome.runtime.getURL("atv.wasm") });
+
+// Progress for whoever is debugging, in the page's console ("[ATV live]").
+// Never logs a password or any of the video's content.
+const stats = { frames: 0, fragments: 0, lost: [] };
+function log(text) {
+  console.log(`[ATV live] ${text}`);
+  command("log", { text: `[ATV live] ${text}` });
+}
+
+function command(action, extra = {}) {
+  if (port) port.postMessage({ action, ...extra });
+}
+
+function setMode(mode) {
+  document.body.classList.toggle("overlay", mode === "overlay");
+  document.body.classList.toggle("banner", mode === "banner");
+  command("show", { mode });
+}
+
+function status(text) {
+  $("status").textContent = text || "";
+  $("status").style.display = text ? "block" : "none";
+}
+
+function note(text, ms = 4000) {
+  $("note").textContent = text;
+  $("note").style.display = "block";
+  clearTimeout(note.timer);
+  note.timer = setTimeout(() => ($("note").style.display = "none"), ms);
+}
+
+function clock(seconds) {
+  const s = Math.max(0, Math.floor(seconds));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+}
+
+// ---------- messages from YouTube's page ----------
+
+window.addEventListener("message", (event) => {
+  if (event.data && event.data.atvLive === "port" && event.ports[0]) {
+    if (port) port.close();
+    port = event.ports[0];
+    port.onmessage = (e) => fromPage(e.data);
+    log("connected to the page");
+  }
+});
+
+function fromPage(msg) {
+  if (msg.type === "page") {
+    reset();
+    return;
+  }
+  if ("time" in msg) yt = msg;
+  if (msg.type === "sample") {
+    stats.samples = (stats.samples || 0) + 1;
+    if (stats.samples <= 4 || stats.samples % 10 === 0) {
+      log(`sample ${stats.samples} (${msg.grid}) at ${msg.streamWidth}x${msg.streamHeight}, YouTube ${msg.time.toFixed(1)} s`);
+    }
+  }
+  if (msg.type === "sample" && state === "idle" && !dismissed) {
+    worker.postMessage({ type: "sample", grid: msg.grid, conf: msg.conf }, [msg.conf]);
+  } else if (msg.type === "frame") {
+    stats.frames++;
+    worker.postMessage({ type: "frame", grid: msg.grid, conf: msg.conf }, [msg.conf]);
+  } else if (msg.type === "yt") {
+    onYouTube(msg);
+  }
+}
+
+function onYouTube(msg) {
+  if (state === "idle") return;
+  // YouTube must play the 1080p copy for the cells to be readable.
+  const low = msg.streamHeight > 0 && msg.streamHeight < NEEDED_HEIGHT && !msg.ad;
+  if (low && !document.body.classList.contains("banner")) {
+    setMode("banner");
+    if (!video.paused) video.pause();
+  } else if (!low && document.body.classList.contains("banner")) {
+    setMode("overlay");
+  }
+  if (msg.event === "visibility") {
+    if (msg.hidden) {
+      // Frame callbacks stop in hidden tabs, so both players stop.
+      video.pause();
+      command("pause");
+    } else if (wantPlaying) {
+      command("play");
+    }
+  }
+  if (msg.event === "tick" || msg.event === "seeked") steer();
+}
+
+// ---------- the decoder ----------
+
+worker.onmessage = (event) => {
+  const msg = event.data;
+  switch (msg.type) {
+    case "detect":
+      if (!msg.tag && (stats.samples || 0) <= 4) log(`no live tag found (${msg.grid})`);
+      if (msg.tag && state === "idle") detected(msg.grid, msg.tag);
+      break;
+    case "leadInReady":
+      log("lead-in read");
+      if (state === "locked") $("lock-detail").textContent = "The video's opening has been read.";
+      break;
+    case "leadInLost":
+      $("lock-error").textContent = "The start of the video could not be read. Reading it again…";
+      command("seek", { time: 0 });
+      break;
+    case "unlockFailed":
+      log(`unlock failed (code ${msg.code})`);
+      state = "locked";
+      $("lock-error").textContent =
+        {
+          1: "That password doesn't open this video.",
+          2: "This video is locked for specific people. Opening those needs the ATV desktop app (coming next).",
+          3: "This video was changed after it was made, so it will not be played.",
+          4: "The signature on this video is not valid, so it will not be played.",
+        }[msg.code] || "This video could not be opened.";
+      break;
+    case "session":
+      opened(msg.info, msg.setup);
+      break;
+    case "fragment":
+      stats.fragments++;
+      queue.push(msg.bytes);
+      pump();
+      break;
+    case "lost":
+      stats.lost.push(msg.segment);
+      log(`segment ${msg.segment} lost${msg.reason ? ` (${msg.reason})` : ""}`);
+      segmentLost(msg.segment);
+      break;
+    case "ready":
+      log("decoder ready");
+      break;
+    case "error":
+      log(`decoder error: ${msg.message}`);
+      status(`ATV: ${msg.message}`);
+      break;
+    default:
+      break;
+  }
+};
+
+function detected(which, tag) {
+  log(`live video found (${which}, tag segment ${tag.segment}, kind ${tag.kind}); YouTube at ${yt && yt.time.toFixed(1)} s`);
+  grid = which;
+  state = "locked";
+  command("read", { grid });
+  setMode("overlay");
+  $("lock").hidden = false;
+  $("password").focus();
+  // The lead-in is at the very start: go back and read it, then return.
+  if (tag.segment !== 0xffffffff && yt && yt.time > 1) {
+    resumeAt = yt.time;
+    command("seek", { time: 0 });
+    command("play");
+  }
+}
+
+$("unlock-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const password = $("password").value;
+  if (!password) return;
+  $("lock-error").textContent = "";
+  $("lock-detail").textContent = "Opening… (this takes about a second)";
+  state = "unlocking";
+  worker.postMessage({ type: "password", password });
+  $("password").value = "";
+});
+
+$("dismiss").addEventListener("click", () => {
+  dismissed = true;
+  reset();
+});
+
+// ---------- playing ----------
+
+function opened(sessionInfo, setup) {
+  info = sessionInfo;
+  log(`opened: ${info.segments} segments, ${info.width}x${info.height} ${info.videoCodec} ${info.audioCodec}, signed by ${info.signer}`);
+  // Segment s starts after the two header frames, the lead-in groups and
+  // its parity group, and s whole segments.
+  base = (2 + 15 * (info.leadInGroups + 1)) / info.fps;
+  $("lock").hidden = true;
+  $("signer").textContent = `Signed by ${info.signer} · ${info.fingerprint}`;
+  $("signer").title = "The name is the signer's own choice. Check the fingerprint with them.";
+  $("signer").style.display = "block";
+  const codecs = info.audioCodec ? `${info.videoCodec}, ${info.audioCodec}` : info.videoCodec;
+  const type = `video/mp4; codecs="${codecs}"`;
+  if (!MediaSource.isTypeSupported(type)) {
+    status("This browser cannot play the video inside (AV1). Try a recent Chrome, Edge or Firefox.");
+    return;
+  }
+  mediaSource = new MediaSource();
+  video.src = URL.createObjectURL(mediaSource);
+  mediaSource.addEventListener(
+    "sourceopen",
+    () => {
+      mediaSource.duration = info.durationMs / 1000;
+      sourceBuffer = mediaSource.addSourceBuffer(type);
+      sourceBuffer.addEventListener("updateend", pump);
+      queue.unshift(setup);
+      pump();
+    },
+    { once: true },
+  );
+  state = "buffering";
+  wantPlaying = true;
+  status("Reading the video…");
+  document.body.classList.add("playing");
+  command("mute", { on: true });
+  if (resumeAt !== null) {
+    const back = resumeAt;
+    resumeAt = null;
+    seekTo(Math.max(0, back - base));
+  } else {
+    command("play");
+  }
+}
+
+function pump() {
+  if (!sourceBuffer || sourceBuffer.updating || queue.length === 0) return;
+  try {
+    sourceBuffer.appendBuffer(queue.shift());
+  } catch (error) {
+    if (error.name === "QuotaExceededError") trim(true);
+    else status(`ATV: ${error.message}`);
+  }
+}
+
+function bufferedAhead() {
+  const t = video.currentTime;
+  for (let i = 0; i < video.buffered.length; i++) {
+    if (video.buffered.start(i) <= t + 0.05 && video.buffered.end(i) > t) return video.buffered.end(i) - t;
+  }
+  return 0;
+}
+
+/// Keep the two players together; called twice a second and on events.
+function steer() {
+  if (!info || !yt) return;
+  const t = video.currentTime;
+  const inner = yt.time - base; // where YouTube is reading, in the video's time
+  const ahead = inner - t;
+  const atEnd = t >= info.durationMs / 1000 - 0.25;
+  if (atEnd) {
+    state = "ended";
+    command("pause");
+  } else if (wantPlaying) {
+    const buffered = bufferedAhead();
+    if (video.paused && buffered >= START_BUFFER) {
+      video.play().catch(() => {});
+      status("");
+    } else if (!video.paused && buffered < 0.25) {
+      video.pause();
+      status("Reading the video…");
+    }
+    state = video.paused ? "buffering" : "playing";
+  }
+  // YouTube reads ahead, but not too far.
+  if (ahead > AHEAD_MAX && !yt.paused) {
+    pausedYouTube = true;
+    command("pause");
+  } else if (ahead < AHEAD_RESUME && yt.paused && !atEnd && (wantPlaying || pausedYouTube)) {
+    pausedYouTube = false;
+    command("play");
+  }
+  showTime();
+  if (Math.floor(t) % 5 === 0) trim(false);
+}
+setInterval(steer, 500);
+setInterval(() => {
+  if (state === "idle" || !yt) return;
+  log(
+    `state ${state}, video ${video.currentTime.toFixed(1)} s (buffered ${bufferedAhead().toFixed(1)} s), YouTube ${yt.time.toFixed(1)} s${yt.paused ? " paused" : ""} at ${yt.streamWidth}x${yt.streamHeight}, frames ${stats.frames}, segments ${stats.fragments}, lost ${JSON.stringify(stats.lost)}`,
+  );
+}, 3000);
+
+function trim(now) {
+  if (!sourceBuffer || sourceBuffer.updating) return;
+  const t = video.currentTime;
+  if (t > KEEP_BEHIND || now) {
+    try {
+      sourceBuffer.remove(0, Math.max(0.1, t - (now ? 4 : KEEP_BEHIND)));
+    } catch (error) {
+      // Busy: next time.
+    }
+  }
+}
+
+function seekTo(t) {
+  if (!info) return;
+  const s = Math.floor(t / 2);
+  video.currentTime = t;
+  // Not yet read? Send YouTube to that segment's start.
+  if (bufferedAhead() <= 0) {
+    worker.postMessage({ type: "seeked" });
+    command("seek", { time: Math.max(0, base + 2 * s - 0.1) });
+    command("play");
+    status("Reading the video…");
+  }
+}
+
+function segmentLost(s) {
+  if (!info) return;
+  if (!retried.has(s)) {
+    retried.add(s);
+    worker.postMessage({ type: "retry", segments: [s] });
+    worker.postMessage({ type: "seeked" });
+    command("seek", { time: Math.max(0, base + 2 * s - 0.1) });
+    command("play");
+    return;
+  }
+  note(`Part of the video at ${clock(2 * s)} could not be read, so it was skipped.`);
+  if (video.currentTime >= 2 * s && video.currentTime < 2 * s + 2) video.currentTime = 2 * s + 2;
+}
+
+function reset() {
+  state = "idle";
+  info = null;
+  grid = null;
+  queue.length = 0;
+  sourceBuffer = null;
+  mediaSource = null;
+  video.removeAttribute("src");
+  video.load();
+  wantPlaying = false;
+  document.body.classList.remove("playing");
+  $("signer").style.display = "none";
+  $("lock").hidden = true;
+  status("");
+  setMode("hidden");
+  command("sample");
+  command("mute", { on: false });
+}
+
+// ---------- controls ----------
+
+function showTime() {
+  if (!info) return;
+  const total = info.durationMs / 1000;
+  $("time").textContent = `${clock(video.currentTime)} / ${clock(total)}`;
+  if (!showTime.dragging) $("seek").value = String(Math.round((video.currentTime / total) * 1000));
+  $("play").textContent = wantPlaying ? "❚❚" : "▶";
+}
+
+$("play").addEventListener("click", () => {
+  wantPlaying = !wantPlaying;
+  if (wantPlaying) {
+    if (state === "ended") seekTo(0);
+    steer();
+  } else {
+    video.pause();
+  }
+  showTime();
+});
+$("seek").addEventListener("input", () => (showTime.dragging = true));
+$("seek").addEventListener("change", () => {
+  showTime.dragging = false;
+  seekTo((Number($("seek").value) / 1000) * (info.durationMs / 1000));
+});
+$("mute").addEventListener("click", () => {
+  video.muted = !video.muted;
+  $("mute").textContent = video.muted ? "🔇" : "🔊";
+});
+$("speed").addEventListener("change", () => {
+  const rate = Number($("speed").value);
+  video.playbackRate = rate;
+  command("rate", { rate });
+});
+$("full").addEventListener("click", () => {
+  if (document.fullscreenElement) document.exitFullscreen();
+  else $("stage").requestFullscreen().catch(() => {});
+});

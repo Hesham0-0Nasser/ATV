@@ -202,6 +202,212 @@ impl GroupReader {
     }
 }
 
+/// A live frame's tag (spec 5.4d).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LiveFrameTag {
+    /// The frame's position among the data frames.
+    pub index: u32,
+    /// The frame is in the video's last group.
+    pub last_group: bool,
+    /// The segment its group belongs to (`u32::MAX` for the lead-in).
+    pub segment: u32,
+    /// [`KIND_DATA`], [`KIND_PARITY`] or [`KIND_LEAD_IN`].
+    pub kind: u8,
+    /// The group's number in its run; a run's parity group comes last.
+    pub group: u8,
+}
+
+/// Live group kinds, as in [`LiveFrameTag::kind`].
+pub const KIND_DATA: u8 = crate::robust::LIVE_DATA;
+pub const KIND_PARITY: u8 = crate::robust::LIVE_PARITY;
+pub const KIND_LEAD_IN: u8 = crate::robust::LIVE_LEAD_IN;
+/// The segment number in the lead-in's tags.
+pub const LEAD_IN_SEGMENT: u32 = crate::live_stream::LEAD_IN_SEGMENT;
+
+impl GroupReader {
+    /// A live frame's tag, or `None` when the tag is unreadable or not live.
+    pub fn read_live_tag(&self, soft: &[u8]) -> Option<LiveFrameTag> {
+        if soft.len() != self.cells() {
+            return None;
+        }
+        let bits = pack(soft, self.layout.capacity());
+        let tag = self.codec.read_tag(&bits)?;
+        let live = tag.live?;
+        Some(LiveFrameTag {
+            index: tag.index,
+            last_group: tag.last_group,
+            segment: live.segment,
+            kind: live.kind,
+            group: live.group,
+        })
+    }
+
+    /// Bytes a live group carries: its block less the CRC-32.
+    pub fn payload_len(&self) -> usize {
+        self.block_len() - crate::live_format::GROUP_CHECK_LEN
+    }
+
+    /// Repair a live group and check its CRC-32. Returns its payload
+    /// ([`GroupReader::payload_len`] bytes), or `None` when it is lost.
+    pub fn recover_payload(&self, frames: &[Option<&[u8]>]) -> Option<Vec<u8>> {
+        let mut block = vec![0u8; self.block_len()];
+        self.recover(frames, &mut block)?;
+        if !crate::live_format::group_ok(&block) {
+            return None;
+        }
+        block.truncate(self.payload_len());
+        Some(block)
+    }
+}
+
+fn pack(soft: &[u8], capacity: usize) -> Vec<u8> {
+    let mut bits = vec![0u8; capacity];
+    for (byte, cells) in bits.iter_mut().zip(soft.chunks_exact(8)) {
+        for (k, &value) in cells.iter().enumerate() {
+            if (value as i8) > 0 {
+                *byte |= 0x80 >> k;
+            }
+        }
+    }
+    bits
+}
+
+/// Rebuild a run's lost group: XOR of the parity payload and the other
+/// data payloads (spec 5.4d). All slices are payload-sized.
+pub fn rebuild_group(parity: &[u8], others: &[&[u8]]) -> Vec<u8> {
+    let mut out = parity.to_vec();
+    for other in others {
+        crate::live_format::xor_into(&mut out, other);
+    }
+    out
+}
+
+/// An opened live video: what the lead-in says, the key to its segments,
+/// and who signed it (the signature was checked). Made from the lead-in's
+/// data groups put back together.
+pub struct LiveSession {
+    header: crate::format::header::Header,
+    raw: [u8; crate::format::header::HEADER_LEN],
+    slot_block: Vec<u8>,
+    key: crate::crypto::Key,
+    lead: crate::live_format::LeadIn,
+    signer: Signer,
+}
+
+impl LiveSession {
+    /// Open with a password and/or key file, or an identity.
+    pub fn open(
+        lead_in: &[u8],
+        protection: Option<&crate::Protection>,
+        identity: Option<&Identity>,
+    ) -> Result<LiveSession, AtvError> {
+        use sha2::Digest as _;
+        let outer = crate::live_format::parse_lead_in(lead_in)?;
+        let header = crate::format::header::Header::from_bytes(&outer.raw)?;
+        if !header.live {
+            return Err(AtvError::NotAtvVideo);
+        }
+        let key = crate::live_stream::unlock_live(
+            &header,
+            &outer.raw,
+            outer.slot_block,
+            protection,
+            identity,
+        )?;
+        let lead = crate::live_format::open_lead_in(&outer, &header, &key)?;
+        let slots: [u8; 32] = sha2::Sha256::digest(outer.slot_block).into();
+        let info = crate::live_format::info_digest(&lead.info, &lead.setup);
+        let signer = identity::verify_over(
+            &lead.signature,
+            &outer.raw,
+            identity::Signed::Live {
+                slots: &slots,
+                info: &info,
+                root: &lead.root,
+            },
+        )?;
+        Ok(LiveSession {
+            raw: outer.raw,
+            slot_block: outer.slot_block.to_vec(),
+            header,
+            key,
+            lead,
+            signer,
+        })
+    }
+
+    /// Open with a password only (the browser's way in without the desktop app).
+    pub fn open_with_password(lead_in: &[u8], password: &str) -> Result<LiveSession, AtvError> {
+        let protection = crate::Protection {
+            password: Some(crate::SecretString::new(password.to_string())),
+            key_file: None,
+        };
+        LiveSession::open(lead_in, Some(&protection), None)
+    }
+
+    pub fn segment_count(&self) -> u32 {
+        self.lead.info.segment_count
+    }
+    pub fn data_groups(&self) -> u8 {
+        self.lead.info.data_groups
+    }
+    pub fn lead_in_groups(&self) -> u16 {
+        self.lead.info.lead_in_groups
+    }
+    /// Frames a second of the ATV video.
+    pub fn fps(&self) -> u8 {
+        self.lead.info.fps
+    }
+    pub fn duration_ms(&self) -> u64 {
+        self.lead.info.duration_ms
+    }
+    pub fn width(&self) -> u16 {
+        self.lead.info.width
+    }
+    pub fn height(&self) -> u16 {
+        self.lead.info.height
+    }
+    pub fn video_codec(&self) -> &str {
+        &self.lead.info.video_codec
+    }
+    pub fn audio_codec(&self) -> &str {
+        &self.lead.info.audio_codec
+    }
+    /// The inner video's setup data (`ftyp` and `moov`), for the player first.
+    pub fn setup(&self) -> &[u8] {
+        &self.lead.setup
+    }
+    pub fn signer(&self) -> &Signer {
+        &self.signer
+    }
+
+    /// Check segment `s` (its data groups' payloads end to end) against the
+    /// signed Merkle root and open it. `Corrupt` when it fails: it must not
+    /// be played.
+    pub fn open_segment(&self, s: u32, payload: &[u8]) -> Result<Vec<u8>, AtvError> {
+        let count = self.segment_count();
+        let parsed = crate::live_format::parse_payload(payload)?;
+        let last = s + 1 == count;
+        if parsed.segment != s || parsed.last != last {
+            return Err(AtvError::Corrupt);
+        }
+        let leaf = crate::live_format::leaf(s, parsed.sealed);
+        if !crate::live_format::verify_proof(&leaf, s, count, &parsed.proof, &self.lead.root) {
+            return Err(AtvError::Corrupt);
+        }
+        crate::live_format::open(
+            &self.key,
+            &self.header,
+            &self.raw,
+            &self.slot_block,
+            s,
+            u8::from(last),
+            parsed.sealed,
+        )
+        .ok_or(AtvError::Corrupt)
+    }
+}
+
 /// The Argon2id step of a password, with ATV's settings (64 MiB, 3 passes,
 /// 4 lanes, spec 6.1), over the NFC-normalised password.
 pub fn argon2id_key(password: &str, salt: &[u8]) -> Result<Zeroizing<[u8; 32]>, AtvError> {

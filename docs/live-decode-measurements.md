@@ -131,3 +131,19 @@ The format is in spec 5.4d. Measured on the development laptop with gyan.dev's f
 - **Survival.** A people-locked live video re-encoded with libx264 CRF 28 restored for its recipient (tests/live.rs).
 
 Not measured yet: long videos, the Safe and High tiers end to end, the encode speed on phones, and real YouTube copies of a live video.
+
+## Step 4: the overlay player on YouTube (16 Dec 2026)
+
+`extension/live/` (load it unpacked; build the decoder first: `cargo build -p atv-wasm --release --target wasm32-unknown-unknown`, then copy `atv_wasm.wasm` to `extension/live/atv.wasm`).
+
+**How it is built, and why.** A probe on youtube.com showed that a content script can run WebAssembly and Media Source, but a Worker made from a blob URL never started (YouTube's page policy). So the player is an extension page (`player.html`) in an iframe laid over YouTube's video: there a Worker runs the decoder, and YouTube's scripts cannot read the frame, so the password and the real video never touch the page. The content script (`shim.js`) only reads frame cells on the GPU, sends them to the frame over a MessageChannel, and plays, pauses, seeks, mutes or changes the speed of YouTube's video when the frame asks. The frame's own policy must allow `'wasm-unsafe-eval'` (it was blocked without it).
+
+**First real run** (the owner's unlisted 60-second password test video `LIVE60`, Standard tier, Chrome 159, Intel UHD, YouTube at 1080p):
+
+- The video was found from a sampled frame within 2 seconds of playing (grid 1080p 4 x 4), the lead-in was read (the player went back to the start for it), and the test password opened it in about a second; "signed by Me" was shown.
+- The real video (720p AV1 with Opus) played with sound over YouTube's player, **3.0-3.2 seconds behind YouTube** once settled, with 1-2 seconds buffered; it stalled once for about 3 seconds at the start, while YouTube read the segments after the lead-in again.
+- All 30 segments were read and opened; **none was lost**.
+- Pause, play and seeking back worked (owner's check); YouTube paused itself when it had read about 8 seconds ahead and resumed later.
+- When the password was entered late (45 s in), the segments read while locked were kept and played at once after unlocking.
+
+Not checked yet on YouTube: the quality prompt below 1080p, a hidden tab, speed changes, and a segment that fails and is read again. Note for testing: the Claude in Chrome tool cannot screenshot a tab while another extension's frame is visible, so the frame sends its progress lines (`[ATV live] …`) to the page's console.
