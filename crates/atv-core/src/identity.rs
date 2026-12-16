@@ -463,7 +463,6 @@ pub(crate) enum Signed<'a> {
     },
     /// Live (spec 5.4d): the hash of the slot block, the hash of the live
     /// info and setup data, and the Merkle root over the sealed segments.
-    #[allow(dead_code)] // live encoder and reader, next part of step 3
     Live {
         slots: &'a [u8; 32],
         info: &'a [u8; 32],

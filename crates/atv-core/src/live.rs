@@ -20,6 +20,117 @@ use crate::types::{Cell, Resolution};
 /// Frames in one repair group.
 pub const FRAMES_PER_GROUP: usize = GROUP_FRAMES;
 
+/// The quality tiers of a live video (spec 5.4d; owner's decision 16 Dec
+/// 2026: Standard by default). Every tier is 1080p with strong repair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Tier {
+    /// 8 x 8 blocks at 30 frames a second: about 0.6 Mbit/s, a 480p inner video.
+    Safe,
+    /// 4 x 4 blocks at 30 frames a second: about 2.4 Mbit/s, a 720p inner video.
+    #[default]
+    Standard,
+    /// 4 x 4 blocks at 60 frames a second: about 5.7 Mbit/s, a 1080p inner video.
+    High,
+}
+
+impl Tier {
+    pub fn cell(self) -> Cell {
+        match self {
+            Tier::Safe => Cell::C8,
+            Tier::Standard | Tier::High => Cell::C4,
+        }
+    }
+
+    /// Frames a second of the ATV (upload) video.
+    pub fn fps(self) -> u32 {
+        match self {
+            Tier::Safe | Tier::Standard => 30,
+            Tier::High => 60,
+        }
+    }
+
+    /// Data groups per 2-second segment (a parity group follows them).
+    pub fn data_groups(self) -> u8 {
+        match self {
+            Tier::Safe | Tier::Standard => 3,
+            Tier::High => 7,
+        }
+    }
+
+    /// Height of the inner video; it is never made larger than the source.
+    pub fn inner_height(self) -> u32 {
+        match self {
+            Tier::Safe => 480,
+            Tier::Standard => 720,
+            Tier::High => 1080,
+        }
+    }
+
+    /// Opus bit rate (kbit/s) and channels.
+    pub fn audio(self) -> (u32, u32) {
+        match self {
+            Tier::Safe => (32, 1),
+            Tier::Standard | Tier::High => (48, 2),
+        }
+    }
+
+    pub(crate) fn code(self) -> u8 {
+        match self {
+            Tier::Safe => 0,
+            Tier::Standard => 1,
+            Tier::High => 2,
+        }
+    }
+}
+
+/// What to make a live video from.
+#[derive(Debug, Clone)]
+pub struct LiveOptions {
+    /// Any video ffmpeg can read.
+    pub input: std::path::PathBuf,
+    /// The ATV video to write (`.mp4`).
+    pub output: std::path::PathBuf,
+    pub tier: Tier,
+    /// Lock with a password and/or key file ...
+    pub protection: Option<crate::Protection>,
+    /// ... or for these people (one of the two, never neither).
+    pub recipients: Vec<crate::PublicIdentity>,
+    /// Every live video is signed.
+    pub sign_with: Identity,
+    pub tools: crate::FfmpegTools,
+}
+
+/// What [`encode_live`] made.
+#[derive(Debug, Clone)]
+pub struct LiveReport {
+    pub output: std::path::PathBuf,
+    pub segments: u32,
+    /// Frames of the ATV video, header frames included.
+    pub frames: u64,
+    pub file_bytes: u64,
+    /// Size and length of the inner video.
+    pub inner_width: u32,
+    pub inner_height: u32,
+    pub seconds: f64,
+    /// The largest segment against the room each segment has, in bytes.
+    pub largest_segment: u64,
+    pub segment_room: u64,
+    /// How many times the inner video was encoded to fit (1 when it fit at once).
+    pub encodes: u32,
+}
+
+/// Make a live video (spec 5.4d): the input re-encoded as AV1 and Opus in
+/// 2-second segments, each sealed and covered by the signed Merkle root,
+/// drawn as Robust frames. Needs an ffmpeg with SVT-AV1 and Opus.
+#[cfg(feature = "native")]
+pub fn encode_live(
+    opts: &LiveOptions,
+    mut on_event: impl FnMut(crate::Event),
+    cancel: &crate::CancelToken,
+) -> Result<LiveReport, AtvError> {
+    crate::live_encode::encode(opts, &mut on_event, cancel)
+}
+
 /// Repairs groups of format 3 Robust frames (LDPC, spec 5.4b).
 pub struct GroupReader {
     layout: Layout,

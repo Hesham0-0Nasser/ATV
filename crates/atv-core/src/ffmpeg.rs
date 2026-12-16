@@ -38,6 +38,9 @@ pub struct FfmpegTools {
     fps_mode: bool,
     /// Whether this ffmpeg has the libaom AV1 encoder, for [`crate::VideoCodec::Av1`].
     pub av1: bool,
+    /// Whether this ffmpeg has the SVT-AV1 encoder and Opus, which live
+    /// videos need (gyan.dev's full build has both; essentials does not).
+    pub svt_av1: bool,
 }
 
 /// Look for a working ffmpeg and ffprobe.
@@ -165,6 +168,7 @@ fn check_candidate(ffmpeg: &Path, folders: &[PathBuf]) -> Result<FfmpegTools, St
         // text (nightly or git builds) are recent, so assume they have it.
         fps_mode: number.is_none_or(|number| number >= (5, 1)),
         av1: has_encoder(&encoders, "libaom-av1"),
+        svt_av1: has_encoder(&encoders, "libsvtav1") && has_encoder(&encoders, "libopus"),
     })
 }
 
@@ -276,6 +280,43 @@ fn failed(stderr: String, status: Option<std::process::ExitStatus>) -> AtvError 
         "it stopped reading and printed no message".to_string()
     };
     AtvError::FfmpegFailed { stderr }
+}
+
+/// Run ffmpeg (or ffprobe) with `args` to the end, stopping it if `cancel`
+/// is set. Fails with the end of what it printed.
+pub(crate) fn run_to_end(
+    program: &Path,
+    args: &[std::ffi::OsString],
+    cancel: &crate::types::CancelToken,
+) -> Result<(), AtvError> {
+    let mut child = quiet_command(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| spawn_failed(program, error))?;
+    let tail = child.stderr.take().map(collect_tail);
+    loop {
+        if cancel.is_cancelled() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(AtvError::Cancelled);
+        }
+        match child.try_wait()? {
+            Some(status) if status.success() => {
+                join_tail(tail);
+                return Ok(());
+            }
+            Some(status) => return Err(failed(join_tail(tail), Some(status))),
+            None => thread::sleep(Duration::from_millis(100)),
+        }
+    }
+}
+
+/// Run a program and return what it printed on stdout, or `None`.
+pub(crate) fn stdout_of(program: &Path, args: &[&str]) -> Option<String> {
+    run_for_stdout(program, args)
 }
 
 /// An ffmpeg process that turns piped raw frames into a video file.

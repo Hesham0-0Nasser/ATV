@@ -360,6 +360,9 @@ pub struct VideoInfo {
     pub recipients: u8,
     /// The video carries a signature (who signed it is only visible after opening it).
     pub signed: bool,
+    /// A live video (spec 5.4d): restoring it gives back its inner video,
+    /// and the ATV browser extension plays it from YouTube.
+    pub live: bool,
     /// Name of the video codec, as ffprobe reports it.
     pub codec: String,
     /// Length in seconds, if ffprobe could tell.
