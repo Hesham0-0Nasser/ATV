@@ -54,6 +54,9 @@ mod invite;
 mod lab;
 mod ldpc;
 pub mod live;
+// Used by the live encoder and reader, the next part of build plan step 3.
+#[allow(dead_code)]
+mod live_format;
 mod progress;
 mod robust;
 #[cfg(feature = "native")]

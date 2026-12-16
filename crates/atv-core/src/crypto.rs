@@ -426,6 +426,8 @@ pub(crate) fn unlock(protection: Option<&Protection>, header: &Header) -> Result
 
 const V5_STREAM_KEY_INFO: &[u8] = b"ATV v5 stream key";
 const V5_COMMITMENT_INFO: &[u8] = b"ATV v5 key commitment";
+#[allow(dead_code)] // live encoder and reader, next part of step 3
+const LIVE_SEGMENT_INFO: &[u8] = b"ATV v5 live segments";
 const V5_PASSWORD_SLOT_INFO: &[u8] = b"ATV v5 password slot";
 /// Length of a password slot's body: the wrapped file key and its tag.
 pub(crate) const PASSWORD_SLOT_LEN: usize = KEY_LEN + TAG_LEN;
@@ -457,6 +459,14 @@ fn hkdf_key(salt: &[u8], material: &[u8], info: &[&[u8]]) -> Result<Key, AtvErro
 /// Version 5: the key that seals the body, from the random file key.
 pub(crate) fn v5_stream_key(file_key: &Key, header: &Header) -> Result<Key, AtvError> {
     hkdf_key(&header.salt, file_key.as_slice(), &[V5_STREAM_KEY_INFO])
+}
+
+/// Live videos (spec 5.4d): the key that seals each segment and the lead-in,
+/// from the random file key.
+// Used by the live encoder and reader, the next part of build plan step 3.
+#[allow(dead_code)]
+pub(crate) fn live_segment_key(file_key: &Key, header: &Header) -> Result<Key, AtvError> {
+    hkdf_key(&header.salt, file_key.as_slice(), &[LIVE_SEGMENT_INFO])
 }
 
 /// Version 5: the commitment to the file key stored in the header, so every
