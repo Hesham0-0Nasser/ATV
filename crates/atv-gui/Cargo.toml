@@ -25,6 +25,10 @@ tauri.workspace = true
 tauri-plugin-dialog.workspace = true
 zeroize.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+# The private pipe the browser extension's helper talks to (live decode).
+tokio = { version = "1", features = ["net", "io-util", "sync", "time"] }
+
 [build-dependencies]
 tauri-build.workspace = true
 

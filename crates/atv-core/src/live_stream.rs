@@ -116,6 +116,19 @@ pub(crate) fn unlock_live(
     protection: Option<&Protection>,
     identity: Option<&Identity>,
 ) -> Result<Key, AtvError> {
+    let file_key = unlock_file_key(header, raw, slot_block, protection, identity)?;
+    crypto::live_segment_key(&file_key, header)
+}
+
+/// Open a live video's slot and return its file key, checked against the
+/// header's commitment.
+pub(crate) fn unlock_file_key(
+    header: &Header,
+    raw: &[u8; HEADER_LEN],
+    slot_block: &[u8],
+    protection: Option<&Protection>,
+    identity: Option<&Identity>,
+) -> Result<Key, AtvError> {
     let parsed = slots::parse(header, slot_block)?;
     let file_key = if header.recipients > 0 {
         let identity = identity.ok_or(AtvError::IdentityRequired)?;
@@ -125,7 +138,7 @@ pub(crate) fn unlock_live(
         crypto::open_password_slot(protection, &slot.body, header, raw)?
     };
     crypto::check_commitment(&file_key, header)?;
-    crypto::live_segment_key(&file_key, header)
+    Ok(file_key)
 }
 
 fn signed<'a>(slots: &'a [u8; 32], info: &'a [u8; 32], root: &'a [u8; 32]) -> Signed<'a> {
@@ -885,6 +898,18 @@ mod tests {
         assert!(matches!(
             LiveSession::open_with_password(&lead, "not the way in"),
             Err(AtvError::IdentityRequired)
+        ));
+        // The file key reopens it (the desktop app's way in for the browser),
+        // and a wrong one is refused.
+        assert!(LiveSession::locked_for_people(&lead).unwrap());
+        let key = session.file_key();
+        let again = LiveSession::open_with_file_key(&lead, &key).unwrap();
+        assert_eq!(again.signer().name, "Maker");
+        let mut wrong = key;
+        wrong[0] ^= 1;
+        assert!(matches!(
+            LiveSession::open_with_file_key(&lead, &wrong),
+            Err(AtvError::WrongKey)
         ));
     }
 

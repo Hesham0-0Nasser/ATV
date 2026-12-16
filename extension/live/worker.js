@@ -156,7 +156,23 @@ function tryLeadIn() {
     return;
   }
   leadInBytes = bytes;
-  reply({ type: "leadInReady" });
+  const ptr = ex.atv_alloc(bytes.length);
+  heap().set(bytes, ptr);
+  const people = ex.atv_locked_for_people(ptr, bytes.length) === 1;
+  ex.atv_free(ptr, bytes.length);
+  // Only the lead-in itself, without the zero bytes that fill its groups:
+  // "ATVL", version, 3 zero bytes, header (128), slot block, sealed part.
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.length);
+  let end = bytes.length;
+  try {
+    const slots = view.getUint32(136, true);
+    const sealed = view.getUint32(140 + slots, true);
+    end = Math.min(bytes.length, 144 + slots + sealed);
+  } catch {
+    // Too short to say: send it whole and let the reader refuse it.
+  }
+  const copy = bytes.slice(0, end);
+  reply({ type: "leadInReady", leadIn: copy.buffer, people }, [copy.buffer]);
   if (pendingPassword !== null) unlock(pendingPassword);
 }
 
@@ -175,14 +191,38 @@ function unlock(password) {
   heap().fill(0, pw, pw + bytes.length);
   ex.atv_free(pw, Math.max(bytes.length, 1));
   ex.atv_free(leadPtr, leadInBytes.length);
+  opened(s);
+}
+
+/// Open with the video's file key (from the ATV app, or kept earlier).
+function unlockWithKey(key) {
+  if (!leadInBytes || key.length !== 32) return;
+  const leadPtr = ex.atv_alloc(leadInBytes.length);
+  heap().set(leadInBytes, leadPtr);
+  const keyPtr = ex.atv_alloc(32);
+  heap().set(key, keyPtr);
+  const s = ex.atv_session_open_key(leadPtr, leadInBytes.length, keyPtr);
+  heap().fill(0, keyPtr, keyPtr + 32);
+  ex.atv_free(keyPtr, 32);
+  ex.atv_free(leadPtr, leadInBytes.length);
+  opened(s);
+}
+
+function opened(s) {
   if (!s) {
     reply({ type: "unlockFailed", code: ex.atv_last_error() });
     return;
   }
+  if (session) ex.atv_session_free(session);
   session = s;
   info = JSON.parse(new TextDecoder().decode(result(ex.atv_session_info(session))));
   const setup = result(ex.atv_session_setup(session));
-  reply({ type: "session", info, setup: setup.buffer }, [setup.buffer]);
+  const keyPtr = ex.atv_alloc(32);
+  ex.atv_session_file_key(session, keyPtr);
+  const fileKey = heap().slice(keyPtr, keyPtr + 32);
+  heap().fill(0, keyPtr, keyPtr + 32);
+  ex.atv_free(keyPtr, 32);
+  reply({ type: "session", info, setup: setup.buffer, fileKey: fileKey.buffer }, [setup.buffer, fileKey.buffer]);
   tryRuns();
 }
 
@@ -254,6 +294,8 @@ onmessage = async (event) => {
       addFrame(msg.grid, msg.conf);
     } else if (msg.type === "password") {
       unlock(msg.password);
+    } else if (msg.type === "key") {
+      unlockWithKey(new Uint8Array(msg.key));
     } else if (msg.type === "retry") {
       // Read these segments again (after a seek back).
       for (const s of msg.segments) {

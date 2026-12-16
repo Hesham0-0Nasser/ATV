@@ -1356,6 +1356,8 @@ const ACTIONS = {
     catch (error) { S.identityError = error === CANCELLED ? "" : errorText(error); }
     render();
   },
+  "live-allow": () => answerLive(true),
+  "live-deny": () => answerLive(false),
   "identity-add-pass": () => askPassphrase("add"),
   "identity-change-pass": () => askPassphrase("change"),
   "identity-remove-pass": () => askPassphrase("remove"),
@@ -1495,6 +1497,43 @@ function closeDialog() {
   S.dialog = null;
   render();
   focusBeforeDialog?.focus?.();
+}
+
+// ------------------------------------------------------- live videos in the browser
+
+/** Requests that ended (the browser gave up or asked again) before being shown. */
+const LIVE_CLOSED = new Set();
+
+/** The ATV extension asks for a live video's key (through the helper). */
+async function liveRequest(id) {
+  let view;
+  try {
+    view = await withIdentity(() => invoke("live_request_view", { id }));
+  } catch (error) {
+    // Cancelled passphrase or a problem: the browser is told no.
+    invoke("answer_live_request", { id, allow: false });
+    return;
+  }
+  if (view.notForYou || LIVE_CLOSED.has(id)) return; // nothing to ask
+  S.live = { id, ...view };
+  const known = {
+    verified: `${view.contactName ?? view.signer}, a verified contact`,
+    contact: `${view.contactName ?? view.signer}, in your contacts (not verified yet)`,
+    unknown: `${view.signer}, who is not in your contacts`,
+  }[view.contact];
+  $("live-body").textContent = `A live video signed by ${known} is playing in your browser. It is locked for you.`;
+  $("live-fp").textContent = view.fingerprint;
+  $("live-dialog").hidden = false;
+  $("live-deny").focus();
+}
+function closeLive() {
+  S.live = null;
+  $("live-dialog").hidden = true;
+}
+function answerLive(allow) {
+  if (!S.live) return;
+  invoke("answer_live_request", { id: S.live.id, allow });
+  closeLive();
 }
 
 // ------------------------------------------------------- identity passphrase
@@ -2165,6 +2204,8 @@ function wire() {
     if (fix === "install") await installTool("ytdlp");
     else if (fix === "check") { S.page = "settings"; await loadTools("now"); }
   });
+  listen("live-request", (event) => liveRequest(event.payload.id));
+  listen("live-request-closed", (event) => { LIVE_CLOSED.add(event.payload.id); if (S.live?.id === event.payload.id) closeLive(); });
   listen("history-changed", (event) => { S.history = event.payload; if (S.page === "history") render(); });
 
   // Drag and drop from the operating system (spec 9.4): Tauri's own webview events.

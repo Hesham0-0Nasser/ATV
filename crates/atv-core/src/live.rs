@@ -289,6 +289,7 @@ pub struct LiveSession {
     header: crate::format::header::Header,
     raw: [u8; crate::format::header::HEADER_LEN],
     slot_block: Vec<u8>,
+    file_key: crate::crypto::Key,
     key: crate::crypto::Key,
     lead: crate::live_format::LeadIn,
     signer: Signer,
@@ -301,19 +302,41 @@ impl LiveSession {
         protection: Option<&crate::Protection>,
         identity: Option<&Identity>,
     ) -> Result<LiveSession, AtvError> {
+        LiveSession::open_with(lead_in, |header, raw, slots| {
+            crate::live_stream::unlock_file_key(header, raw, slots, protection, identity)
+        })
+    }
+
+    /// Open with the video's file key, as the ATV desktop app hands it to the
+    /// browser extension (or as kept from an earlier opening). It is checked
+    /// against the header's commitment; a wrong key is `WrongKey`.
+    pub fn open_with_file_key(
+        lead_in: &[u8],
+        file_key: &[u8; 32],
+    ) -> Result<LiveSession, AtvError> {
+        LiveSession::open_with(lead_in, |header, _, _| {
+            let key: crate::crypto::Key = Zeroizing::new(*file_key);
+            crate::crypto::check_commitment(&key, header).map_err(|_| AtvError::WrongKey)?;
+            Ok(key)
+        })
+    }
+
+    fn open_with(
+        lead_in: &[u8],
+        unlock: impl FnOnce(
+            &crate::format::header::Header,
+            &[u8; crate::format::header::HEADER_LEN],
+            &[u8],
+        ) -> Result<crate::crypto::Key, AtvError>,
+    ) -> Result<LiveSession, AtvError> {
         use sha2::Digest as _;
         let outer = crate::live_format::parse_lead_in(lead_in)?;
         let header = crate::format::header::Header::from_bytes(&outer.raw)?;
         if !header.live {
             return Err(AtvError::NotAtvVideo);
         }
-        let key = crate::live_stream::unlock_live(
-            &header,
-            &outer.raw,
-            outer.slot_block,
-            protection,
-            identity,
-        )?;
+        let file_key = unlock(&header, &outer.raw, outer.slot_block)?;
+        let key = crate::crypto::live_segment_key(&file_key, &header)?;
         let lead = crate::live_format::open_lead_in(&outer, &header, &key)?;
         let slots: [u8; 32] = sha2::Sha256::digest(outer.slot_block).into();
         let info = crate::live_format::info_digest(&lead.info, &lead.setup);
@@ -330,6 +353,7 @@ impl LiveSession {
             raw: outer.raw,
             slot_block: outer.slot_block.to_vec(),
             header,
+            file_key,
             key,
             lead,
             signer,
@@ -379,6 +403,20 @@ impl LiveSession {
     }
     pub fn signer(&self) -> &Signer {
         &self.signer
+    }
+
+    /// The video's file key: what the ATV app hands the extension, and what
+    /// the extension may keep for this video. Treat it like a password.
+    pub fn file_key(&self) -> [u8; 32] {
+        *self.file_key
+    }
+
+    /// Whether the video is locked for people (rather than a password or
+    /// key file), read from a lead-in's readable part without any key.
+    pub fn locked_for_people(lead_in: &[u8]) -> Result<bool, AtvError> {
+        let outer = crate::live_format::parse_lead_in(lead_in)?;
+        let header = crate::format::header::Header::from_bytes(&outer.raw)?;
+        Ok(header.recipients > 0)
     }
 
     /// Check segment `s` (its data groups' payloads end to end) against the

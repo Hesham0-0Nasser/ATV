@@ -3,6 +3,8 @@
 //! Passwords are read from a prompt or from standard input, never from an
 //! argument, because arguments are visible to other programs.
 
+mod native_host;
+
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -302,6 +304,16 @@ impl From<ResolutionArg> for Resolution {
 }
 
 fn main() -> ExitCode {
+    // Started by Chrome as the ATV extension's helper (live decode).
+    if let Some(origin) = std::env::args()
+        .nth(1)
+        .filter(|arg| arg.starts_with("chrome-extension://"))
+    {
+        return match native_host::run(&origin) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(_) => ExitCode::FAILURE,
+        };
+    }
     let cli = Cli::parse();
     let cancel = CancelToken::new();
     let on_ctrl_c = cancel.clone();

@@ -28,6 +28,7 @@
   let lastSample = 0;
   const readers = {};
   let busy = 0;
+  let frames = 0;
 
   function layout(name) {
     const g = GRIDS[name];
@@ -46,20 +47,31 @@
     return readers[name];
   }
 
+  // The watch page's own player. YouTube's hover previews on thumbnails are
+  // players too (also #movie_player); the frame must never jump to one.
   function player() {
-    return document.querySelector("#movie_player");
+    return (
+      document.querySelector("ytd-watch-flexy #movie_player, ytd-watch-grid #movie_player") ||
+      document.querySelector("#movie_player:not(.ytp-inline-preview-mode)")
+    );
   }
 
   function adShowing() {
-    return !!document.querySelector("#movie_player.ad-showing");
+    const host = player();
+    return !!host && host.classList.contains("ad-showing");
   }
 
   // ---------- the ATV frame ----------
 
+  // The frame lives inside YouTube's player, so it stays visible in
+  // YouTube's full screen. (Tools that inspect the page, such as some
+  // automation extensions, can remove it; it is then made again.)
   function ensureFrame() {
     const host = player();
     if (!host) return;
     if (frame && frame.isConnected && frame.parentElement === host) return;
+    frames++;
+    console.log(`[ATV live] page: player frame ${frames} made`);
     frame = document.createElement("iframe");
     frame.src = chrome.runtime.getURL("player.html");
     frame.allow = "fullscreen; autoplay";
@@ -67,6 +79,15 @@
     frame.style.cssText =
       "position:absolute;z-index:60;border:0;display:none;background:transparent;color-scheme:normal";
     host.appendChild(frame);
+    const watched = frame;
+    new MutationObserver((changes, observer) => {
+      for (const change of changes) {
+        if ([...change.removedNodes].includes(watched)) {
+          console.log(`[ATV live] page: player frame removed from <${change.target.nodeName.toLowerCase()}>`);
+          observer.disconnect();
+        }
+      }
+    }).observe(host, { childList: true });
     // A new channel for every load: the frame's page can load again (when
     // YouTube moves the player), and a port can only be handed over once.
     frame.addEventListener("load", () => {
@@ -82,12 +103,21 @@
   }
 
   function place() {
-    if (!frame || !video) return;
-    const host = player().getBoundingClientRect();
+    if (!frame || !video || !frame.parentElement) return;
+    const hostBox = frame.parentElement.getBoundingClientRect();
     const box = video.getBoundingClientRect();
-    const left = box.left - host.left;
-    const top = box.top - host.top;
-    if (mode === "banner") {
+    const left = box.left - hostBox.left;
+    const top = box.top - hostBox.top;
+    if (mode === "badge") {
+      // A video locked for someone else: only a small badge.
+      Object.assign(frame.style, {
+        display: "block",
+        left: `${left + 12}px`,
+        top: `${top + 12}px`,
+        width: "290px",
+        height: "34px",
+      });
+    } else if (mode === "banner") {
       Object.assign(frame.style, {
         display: "block",
         left: `${left}px`,
@@ -199,7 +229,8 @@
   }
 
   function attach() {
-    const found = document.querySelector("#movie_player video");
+    const host = player();
+    const found = host && host.querySelector("video");
     if (!found || found === video) return;
     video = found;
     const v = video;
@@ -233,4 +264,5 @@
     if (video) send({ type: "yt", event: "tick", ...status() });
   }, 500);
   new ResizeObserver(() => place()).observe(document.documentElement);
+  window.addEventListener("scroll", () => place(), { passive: true });
 })();

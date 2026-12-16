@@ -654,3 +654,62 @@ pub unsafe extern "C" fn atv_session_open_segment(
         Err(_) => -1,
     }
 }
+
+/// Open a live video's lead-in with its 32-byte file key (from the ATV app,
+/// or kept from an earlier opening). Null on failure; see [`atv_last_error`].
+///
+/// # Safety
+/// See the module note.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn atv_session_open_key(
+    lead_in: *const u8,
+    lead_in_len: usize,
+    key: *const u8,
+) -> *mut LiveSession {
+    // SAFETY: as stated.
+    let (Some(lead_in), Some(key)) = (unsafe { slice(lead_in, lead_in_len) }, unsafe {
+        array::<32>(key)
+    }) else {
+        LAST_ERROR.with(|e| *e.borrow_mut() = 5);
+        return std::ptr::null_mut();
+    };
+    match LiveSession::open_with_file_key(lead_in, key) {
+        Ok(session) => {
+            LAST_ERROR.with(|e| *e.borrow_mut() = 0);
+            Box::into_raw(Box::new(session))
+        }
+        Err(error) => {
+            LAST_ERROR.with(|e| *e.borrow_mut() = error_code(&error));
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// The session's file key, 32 bytes to `out`. 0 on success.
+///
+/// # Safety
+/// `session` must be live; `out` holds 32 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn atv_session_file_key(session: *const LiveSession, out: *mut u8) -> i32 {
+    // SAFETY: as stated.
+    let (Some(s), Some(out)) = (unsafe { session.as_ref() }, unsafe { slice_mut(out, 32) }) else {
+        return -1;
+    };
+    out.copy_from_slice(&s.file_key());
+    0
+}
+
+/// 1 when a lead-in is locked for people, 0 for a password or key file, -1
+/// when it cannot be read.
+///
+/// # Safety
+/// See the module note.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn atv_locked_for_people(lead_in: *const u8, len: usize) -> i32 {
+    // SAFETY: as stated.
+    match unsafe { slice(lead_in, len) }.map(LiveSession::locked_for_people) {
+        Some(Ok(true)) => 1,
+        Some(Ok(false)) => 0,
+        _ => -1,
+    }
+}

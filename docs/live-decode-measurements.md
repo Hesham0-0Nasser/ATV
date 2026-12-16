@@ -154,3 +154,13 @@ Not measured yet: long videos, the Safe and High tiers end to end, the encode sp
 - A lost segment: YouTube went back to its start, it was read again and playback went on.
 
 These checks found and fixed three bugs: the steering loop restarted playback in a hidden tab and at 480p; a lost segment was reported again for every later group of it; and when segments were lost, YouTube could stay paused (it had read "far enough ahead") while the player waited for exactly those segments. Now YouTube always keeps reading while the player is starved, and a loss at more than 1x speed drops back to 1x with a note. Note for testing: the Claude in Chrome tool cannot screenshot a tab while another extension's frame is visible, so the frame sends its progress lines (`[ATV live] …`) to the page's console.
+
+## Step 5: keys (16 Dec 2026)
+
+With the development ATV app running and the helper registered for Chrome, on the owner's unlisted test videos (owner's checks, with the console log):
+
+- **A video locked for people** (`LIVE30 PEOPLE`, locked for the owner's identity and signed by the test identity "Me"): the extension sent the 12 KB lead-in to the app; the app came forward with "Open this video in your browser?"; after "Open in Browser" the video opened (signed by Me) and played.
+- **A password video** (`LIVE60`): unlocked from the toolbar popup with "Remember"; after reloading the tab it played again without asking.
+- **A video for someone else**: with the app switched to another identity and the kept keys forgotten, `LIVE30 PEOPLE` showed only the small "locked for someone else" badge.
+
+Found on the way: the player frame did not appear after a manifest change until the extension's own policy allowed `'wasm-unsafe-eval'`; key storage and native messaging now go through a background service worker; the page script now picks YouTube's main player, not a hover preview; the same video asking again closes the app's older prompts. The repeated frame reloads seen during testing came from the Claude in Chrome tool inspecting the tab (each one matched a tool call), not from YouTube.

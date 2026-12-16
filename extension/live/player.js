@@ -31,6 +31,34 @@ let dismissed = false;
 // stop there), and YouTube streaming below 1080p (the cells are unreadable).
 let tabHidden = false;
 let lowQuality = false;
+// The video being opened: its lead-in, its id (SHA-256 of the lead-in),
+// whether it is locked for people, and whether to remember its key.
+let leadIn = null;
+let videoId = null;
+let forPeople = false;
+let remember = false;
+let usedStoredKey = false;
+let contactNote = "";
+const inExtension = !!(globalThis.chrome && chrome.runtime && chrome.runtime.id);
+
+/// Ask the background worker, which keeps the keys and talks to the ATV
+/// app's helper. Resolves with its answer, or { error } after `ms`.
+function background(message, ms) {
+  if (!inExtension) return Promise.resolve({ error: "not in the extension" });
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve({ error: "no answer in time" }), ms);
+    try {
+      chrome.runtime.sendMessage(message, (answer) => {
+        clearTimeout(timer);
+        if (chrome.runtime.lastError) resolve({ error: chrome.runtime.lastError.message });
+        else resolve(answer || { error: "no answer" });
+      });
+    } catch (error) {
+      clearTimeout(timer);
+      resolve({ error: error.message });
+    }
+  });
+}
 
 // In the extension the decoder comes from the extension; on the local
 // test page (test.html) from beside this file.
@@ -55,6 +83,7 @@ function command(action, extra = {}) {
 function setMode(mode) {
   document.body.classList.toggle("overlay", mode === "overlay");
   document.body.classList.toggle("banner", mode === "banner");
+  document.body.classList.toggle("badge", mode === "badge");
   command("show", { mode });
 }
 
@@ -143,8 +172,8 @@ worker.onmessage = (event) => {
       if (msg.tag && state === "idle") detected(msg.grid, msg.tag);
       break;
     case "leadInReady":
-      log("lead-in read");
-      if (state === "locked") $("lock-detail").textContent = "The video's opening has been read.";
+      log(`lead-in read (${msg.people ? "locked for people" : "password"})`);
+      leadInRead(msg.leadIn, msg.people);
       break;
     case "leadInLost":
       $("lock-error").textContent = "The start of the video could not be read. Reading it again…";
@@ -153,6 +182,12 @@ worker.onmessage = (event) => {
     case "unlockFailed":
       log(`unlock failed (code ${msg.code})`);
       state = "locked";
+      if (usedStoredKey) {
+        // A kept key that no longer fits: forget it and ask again.
+        usedStoredKey = false;
+        background({ type: "atv-forget-key", id: videoId }, 5000);
+        if (forPeople) askApp();
+      }
       $("lock-error").textContent =
         {
           1: "That password doesn't open this video.",
@@ -162,6 +197,7 @@ worker.onmessage = (event) => {
         }[msg.code] || "This video could not be opened.";
       break;
     case "session":
+      keepKey(new Uint8Array(msg.fileKey));
       opened(msg.info, msg.setup);
       break;
     case "fragment":
@@ -202,16 +238,132 @@ function detected(which, tag) {
   }
 }
 
+// ---------- keys (build plan step 5) ----------
+
+async function leadInRead(bytes, people) {
+  leadIn = new Uint8Array(bytes);
+  forPeople = people;
+  videoId = await ATVKeys.videoId(leadIn);
+  const kept = await background({ type: "atv-get-key", id: videoId }, 5000);
+  if (kept.error) log(`kept keys could not be read: ${kept.error}`);
+  if (kept.key) {
+    log("using the key kept for this video");
+    usedStoredKey = true;
+    const key = ATVKeys.unb64(kept.key);
+    worker.postMessage({ type: "key", key: key.buffer }, [key.buffer]);
+    return;
+  }
+  if (forPeople) askApp();
+  else $("lock-detail").textContent = "Or use the ATV button in the browser's toolbar.";
+}
+
+function lockText(error, detail) {
+  $("lock-error").textContent = error || "";
+  $("lock-detail").textContent = detail || "";
+}
+
+/// A video locked for people: the ATV app on this computer opens it with
+/// the person's identity (after asking them) and hands back only its key.
+function askApp() {
+  $("unlock-form").hidden = true;
+  $("ask-again").hidden = true;
+  lockText("", "Asking the ATV app on this computer. Confirm there to watch.");
+  log(`asking the ATV app (${leadIn.length} bytes)`);
+  background({ type: "atv-native", payload: { op: "unlock", leadIn: ATVKeys.b64(leadIn) } }, 200000).then(
+    (reply) => onAppAnswer(reply.answer, reply.error),
+  );
+}
+
+function onAppAnswer(answer, error) {
+  {
+    if (error || !answer) {
+      log(`helper not reached: ${error}`);
+      lockText("The ATV app's helper is not set up on this computer.", "Install or update the ATV app, then reload this page.");
+      return;
+    }
+    log(`ATV app answered: ${answer.ok ? "opened" : answer.error}`);
+    if (answer.ok) {
+      contactNote = contactText(answer.contact);
+      const key = ATVKeys.unb64(answer.fileKey);
+      lockText("", "Opening…");
+      worker.postMessage({ type: "key", key: key.buffer }, [key.buffer]);
+      return;
+    }
+    if (answer.error === "not_recipient") {
+      // Not for this person: only a small locked badge, nothing else.
+      $("lock").hidden = true;
+      command("sample");
+      state = "foreign";
+      setMode("badge");
+      return;
+    }
+    // A video for people opens only through the app: no password field.
+    $("unlock-form").hidden = false;
+    passwordParts(false);
+    $("ask-again").hidden = false;
+    const texts = {
+      denied: ["You chose not to open this video."],
+      timeout: ["The ATV app got no answer in time."],
+      no_identity: ["Set up your identity in the ATV app first (Settings, My identity)."],
+      app_closed: ["Open the ATV app on this computer, then ask again."],
+    };
+    lockText(...(texts[answer.error] || ["The ATV app could not open this video."]));
+  }
+}
+
+function passwordParts(show) {
+  $("password").hidden = !show;
+  $("remember").parentElement.hidden = !show;
+  $("unlock-form").querySelector("button[type=submit]").hidden = !show;
+}
+
+function contactText(status) {
+  return { verified: " · a verified contact ✓", contact: " · in your contacts" }[status] || "";
+}
+
+async function keepKey(key) {
+  if (!inExtension || !videoId) return;
+  const kept = await background({ type: "atv-put-key", id: videoId, key: ATVKeys.b64(key), remember }, 5000);
+  if (kept.error) log(`the key could not be kept: ${kept.error}`);
+  if (forPeople || contactNote) return;
+  // A password video: ask the ATV app (if it is open) whether the signer
+  // is a contact. No prompt there: this tab already holds the key.
+  const reply = await background(
+    { type: "atv-native", payload: { op: "contact", leadIn: ATVKeys.b64(leadIn), fileKey: ATVKeys.b64(key) } },
+    10000,
+  );
+  if (reply.answer && reply.answer.ok) {
+    contactNote = contactText(reply.answer.contact);
+    showSigner();
+  }
+}
+
+function tryPassword(password, keep) {
+  remember = keep;
+  lockText("", "Opening… (this takes about a second)");
+  state = "unlocking";
+  worker.postMessage({ type: "password", password });
+}
+
 $("unlock-form").addEventListener("submit", (event) => {
   event.preventDefault();
   const password = $("password").value;
   if (!password) return;
-  $("lock-error").textContent = "";
-  $("lock-detail").textContent = "Opening… (this takes about a second)";
-  state = "unlocking";
-  worker.postMessage({ type: "password", password });
   $("password").value = "";
+  tryPassword(password, $("remember").checked);
 });
+
+$("ask-again").addEventListener("click", () => askApp());
+
+// The toolbar popup sends the password here.
+if (globalThis.chrome && chrome.runtime && chrome.runtime.onMessage) {
+  chrome.runtime.onMessage.addListener((message, sender, respond) => {
+    if (message?.type !== "atv-password" || state !== "locked" || forPeople) return false;
+    tryPassword(message.password, !!message.remember);
+    respond({ text: "Unlocking the video in this tab…" });
+    return false;
+  });
+}
 
 $("dismiss").addEventListener("click", () => {
   dismissed = true;
@@ -227,7 +379,7 @@ function opened(sessionInfo, setup) {
   // its parity group, and s whole segments.
   base = (2 + 15 * (info.leadInGroups + 1)) / info.fps;
   $("lock").hidden = true;
-  $("signer").textContent = `Signed by ${info.signer} · ${info.fingerprint}`;
+  showSigner();
   $("signer").title = "The name is the signer's own choice. Check the fingerprint with them.";
   $("signer").style.display = "block";
   const codecs = info.audioCodec ? `${info.videoCodec}, ${info.audioCodec}` : info.videoCodec;
@@ -261,6 +413,11 @@ function opened(sessionInfo, setup) {
   } else {
     command("play");
   }
+}
+
+function showSigner() {
+  if (!info) return;
+  $("signer").textContent = `Signed by ${info.signer} · ${info.fingerprint}${contactNote}`;
 }
 
 function pump() {
@@ -380,6 +537,16 @@ function segmentLost(s) {
 
 function reset() {
   state = "idle";
+  leadIn = null;
+  videoId = null;
+  forPeople = false;
+  remember = false;
+  usedStoredKey = false;
+  contactNote = "";
+  $("unlock-form").hidden = false;
+  passwordParts(true);
+  $("ask-again").hidden = true;
+  lockText("", "");
   info = null;
   grid = null;
   queue.length = 0;

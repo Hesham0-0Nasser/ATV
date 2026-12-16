@@ -35,6 +35,10 @@
   #banner { display: none; height: 56px; box-sizing: border-box; padding: 10px 14px; background: rgba(28,28,32,.95);
     align-items: center; gap: 10px; }
   body.banner #banner { display: flex; }
+  #badge { display: none; height: 100%; box-sizing: border-box; padding: 0 12px; align-items: center; gap: 6px;
+    background: rgba(28,28,32,.92); border-radius: 8px; font-size: 12px; }
+  body.badge #badge { display: flex; }
+  .card label { display: flex; gap: 6px; align-items: center; margin-top: 10px; color: #c9c9d1; }
   #note { position: absolute; left: 50%; bottom: 56px; transform: translateX(-50%); background: rgba(0,0,0,.7);
     padding: 6px 12px; border-radius: 8px; display: none; }
 </style>
@@ -44,6 +48,7 @@
     <strong>ATV live video.</strong>
     <span id="banner-text">Choose 1080p in YouTube's quality menu (the ⚙ button) so it can be read.</span>
   </div>
+  <div id="badge">🔒 ATV video · locked for someone else</div>
   <div id="stage">
     <video id="video" playsinline></video>
     <div id="signer"></div>
@@ -54,7 +59,8 @@
       <p>Enter the video's password to watch it. It is typed into the ATV extension, which YouTube's page cannot read, and kept only until you close this tab.</p>
       <form id="unlock-form">
         <input id="password" type="password" autocomplete="off" placeholder="Password">
-        <div class="row"><button type="submit">Unlock</button><button type="button" class="plain" id="dismiss">Not now</button></div>
+        <label><input id="remember" type="checkbox"> Remember this video on this computer</label>
+        <div class="row"><button type="submit">Unlock</button><button type="button" class="plain" id="ask-again" hidden>Ask the ATV app again</button><button type="button" class="plain" id="dismiss">Not now</button></div>
       </form>
       <div class="error" id="lock-error"></div>
       <div class="small" id="lock-detail"></div>
@@ -68,6 +74,7 @@
       <button class="plain" id="full" title="Full screen">⛶</button>
     </div>
   </div>
+  <script src="keys.js"></script>
   <script src="player.js"></script>
 </body>
 </html>
