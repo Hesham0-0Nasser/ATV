@@ -119,3 +119,15 @@ So LDPC repairs from the browser's own confidence values, sampled straight from 
 | SHA-256 (Merkle checks) | 70 MB/s | 82 MB/s | same as above |
 
 Everything except the LDPC repair is far faster than needed. The LDPC repair is the part to watch: one Worker keeps up with Standard, High needs two, on this laptop. Weaker computers are not measured.
+
+## Step 3: the live encoder (16 Dec 2026)
+
+The format is in spec 5.4d. Measured on the development laptop with gyan.dev's ffmpeg 8.1 full build (SVT-AV1 4.0.1):
+
+- **SVT-AV1 rate control.** Plain `-b:v 2000k` overshot the 2-second budget by 55% on the first fragment (954 KB). `-maxrate` is refused without `-crf` ("Max Bitrate only supported with CRF mode"). Capped CRF (`-crf 35 -maxrate 2100k`) gave fragments of 550-650 KB on a deliberately hard test picture (testsrc2), at most about 20% over the cap. So the encoder starts at 80% of a segment's room and encodes again with a lower cap if a fragment is still too big.
+- **Key frames.** `-g 60` with `keyint=60:scd=0` put a key frame at exactly every 2 seconds; `+frag_keyframe` made one fragment per key frame.
+- **Playback.** Chrome 159's Media Source player (`av01.0.05M.08, opus`) played the setup data plus one fragment from the middle at its own time (4.0-6.0 s), and fragments with a gap between them, with no dropped frames.
+- **Whole video.** A 10-second 720p test clip (testsrc2 + tone) at the Standard tier: 5 segments, 332 frames, 19.8 MB of ATV video, made in 6.3 s (first encode fitted: largest segment 605 KB of 616 KB room). `atv decode` gave back a 2.87 MB, 10.0-second AV1 + Opus file that ffmpeg decodes without an error, in 2.3 s.
+- **Survival.** A people-locked live video re-encoded with libx264 CRF 28 restored for its recipient (tests/live.rs).
+
+Not measured yet: long videos, the Safe and High tiers end to end, the encode speed on phones, and real YouTube copies of a live video.
