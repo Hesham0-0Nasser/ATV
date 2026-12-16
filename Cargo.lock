@@ -157,6 +157,7 @@ dependencies = [
  "clap",
  "ctrlc",
  "rpassword",
+ "serde_json",
  "tempfile",
 ]
 
@@ -205,6 +206,7 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-dialog",
  "tempfile",
+ "tokio",
  "zeroize",
 ]
 
