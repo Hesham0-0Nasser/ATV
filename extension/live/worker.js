@@ -113,7 +113,7 @@ function place(tag, payload) {
     tryLeadIn();
     return;
   }
-  if (delivered.has(tag.segment)) return;
+  if (delivered.has(tag.segment) || lost.has(tag.segment)) return;
   let run = runs.get(tag.segment);
   if (!run) {
     run = { data: [], parity: undefined, seen: 0 };

@@ -146,4 +146,11 @@ Not measured yet: long videos, the Safe and High tiers end to end, the encode sp
 - Pause, play and seeking back worked (owner's check); YouTube paused itself when it had read about 8 seconds ahead and resumed later.
 - When the password was entered late (45 s in), the segments read while locked were kept and played at once after unlocking.
 
-Not checked yet on YouTube: the quality prompt below 1080p, a hidden tab, speed changes, and a segment that fails and is read again. Note for testing: the Claude in Chrome tool cannot screenshot a tab while another extension's frame is visible, so the frame sends its progress lines (`[ATV live] …`) to the page's console.
+**The other events of the plan's table**, checked on a local test page (`extension/live/test.html`) that runs the same `shim.js` and player with the LIVE60 file standing in for YouTube's player, and can fake a smaller stream and a hidden tab:
+
+- Speed 1.5x: both players at 1.5x; the video advanced 17.9 s in 12 s, nothing lost, about 4 s behind.
+- Hidden tab: both players paused; both resumed when the tab was visible again.
+- YouTube at 480p: the player paused and shrank to a 56-pixel banner asking for 1080p (so YouTube's own menu can be reached); at 1080p again it filled the player and played on.
+- A lost segment: YouTube went back to its start, it was read again and playback went on.
+
+These checks found and fixed three bugs: the steering loop restarted playback in a hidden tab and at 480p; a lost segment was reported again for every later group of it; and when segments were lost, YouTube could stay paused (it had read "far enough ahead") while the player waited for exactly those segments. Now YouTube always keeps reading while the player is starved, and a loss at more than 1x speed drops back to 1x with a note. Note for testing: the Claude in Chrome tool cannot screenshot a tab while another extension's frame is visible, so the frame sends its progress lines (`[ATV live] …`) to the page's console.

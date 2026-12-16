@@ -27,8 +27,18 @@ let pausedYouTube = false;
 let resumeAt = null; // YouTube time to go back to after reading the lead-in
 const retried = new Set();
 let dismissed = false;
+// Holds that stop playing whatever else says: a hidden tab (frame callbacks
+// stop there), and YouTube streaming below 1080p (the cells are unreadable).
+let tabHidden = false;
+let lowQuality = false;
 
-worker.postMessage({ type: "init", wasm: chrome.runtime.getURL("atv.wasm") });
+// In the extension the decoder comes from the extension; on the local
+// test page (test.html) from beside this file.
+const wasmUrl =
+  globalThis.chrome && chrome.runtime && chrome.runtime.getURL
+    ? chrome.runtime.getURL("atv.wasm")
+    : new URL("atv.wasm", location.href).href;
+worker.postMessage({ type: "init", wasm: wasmUrl });
 
 // Progress for whoever is debugging, in the page's console ("[ATV live]").
 // Never logs a password or any of the video's content.
@@ -101,21 +111,24 @@ function fromPage(msg) {
 function onYouTube(msg) {
   if (state === "idle") return;
   // YouTube must play the 1080p copy for the cells to be readable.
-  const low = msg.streamHeight > 0 && msg.streamHeight < NEEDED_HEIGHT && !msg.ad;
-  if (low && !document.body.classList.contains("banner")) {
+  lowQuality = msg.streamHeight > 0 && msg.streamHeight < NEEDED_HEIGHT && !msg.ad;
+  if (lowQuality && !document.body.classList.contains("banner")) {
     setMode("banner");
-    if (!video.paused) video.pause();
-  } else if (!low && document.body.classList.contains("banner")) {
+    video.pause();
+    log(`YouTube is streaming ${msg.streamHeight}p: asking for 1080p`);
+  } else if (!lowQuality && document.body.classList.contains("banner")) {
     setMode("overlay");
+    log("back at 1080p");
   }
-  if (msg.event === "visibility") {
-    if (msg.hidden) {
-      // Frame callbacks stop in hidden tabs, so both players stop.
-      video.pause();
-      command("pause");
-    } else if (wantPlaying) {
-      command("play");
-    }
+  const wasHidden = tabHidden;
+  tabHidden = !!msg.hidden;
+  if (tabHidden && !wasHidden) {
+    // Frame callbacks stop in hidden tabs, so both players stop.
+    video.pause();
+    command("pause");
+    log("tab hidden: paused");
+  } else if (!tabHidden && wasHidden) {
+    log("tab visible again");
   }
   if (msg.event === "tick" || msg.event === "seeked") steer();
 }
@@ -271,6 +284,12 @@ function bufferedAhead() {
 /// Keep the two players together; called twice a second and on events.
 function steer() {
   if (!info || !yt) return;
+  if (tabHidden || lowQuality) {
+    if (!video.paused) video.pause();
+    if (tabHidden && !yt.paused) command("pause");
+    showTime();
+    return;
+  }
   const t = video.currentTime;
   const inner = yt.time - base; // where YouTube is reading, in the video's time
   const ahead = inner - t;
@@ -289,8 +308,13 @@ function steer() {
     }
     state = video.paused ? "buffering" : "playing";
   }
-  // YouTube reads ahead, but not too far.
-  if (ahead > AHEAD_MAX && !yt.paused) {
+  // YouTube reads ahead, but not too far; while the video is starved it
+  // always keeps reading, whatever the distance.
+  const starved = wantPlaying && !atEnd && bufferedAhead() < START_BUFFER;
+  if (starved && yt.paused) {
+    pausedYouTube = false;
+    command("play");
+  } else if (ahead > AHEAD_MAX && !yt.paused && !starved) {
     pausedYouTube = true;
     command("pause");
   } else if (ahead < AHEAD_RESUME && yt.paused && !atEnd && (wantPlaying || pausedYouTube)) {
@@ -335,6 +359,13 @@ function seekTo(t) {
 
 function segmentLost(s) {
   if (!info) return;
+  // Faster than normal and losing segments: this computer cannot keep up.
+  if (video.playbackRate > 1) {
+    video.playbackRate = 1;
+    $("speed").value = "1";
+    command("rate", { rate: 1 });
+    note("Back to normal speed: the video could not be read faster on this computer.");
+  }
   if (!retried.has(s)) {
     retried.add(s);
     worker.postMessage({ type: "retry", segments: [s] });
