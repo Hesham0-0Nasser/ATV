@@ -3,10 +3,13 @@
 //!
 //! The extension never sees the identity. It sends a live video's lead-in to
 //! a small helper (`atv`, started by Chrome through native messaging), which
-//! passes it over a private named pipe to this app. The app asks the person
-//! in its window ("Open this video in your browser? Signed by …"), asking
-//! for the identity's passphrase first if it is locked, and answers with
-//! that one video's file key, or a refusal. One line of JSON each way.
+//! passes it over a private named pipe to this app. When the person's
+//! identity opens the video, the app answers at once with that one video's
+//! file key, with no question (owner's decision, 16 Dec 2026: "like a normal
+//! YouTube video"). Only an identity locked with a passphrase that is not
+//! unlocked yet brings the app forward to ask for the passphrase. One line
+//! of JSON each way. (With the app closed, the helper opens unlocked
+//! identities itself.)
 //!
 //! Requests: `{"op":"unlock","leadIn":"<base64>","origin":"…"}` and
 //! `{"op":"contact","leadIn":"…","fileKey":"…"}` (whether a video's signer
@@ -160,9 +163,26 @@ async fn unlock(app: &AppHandle, lead_in: Vec<u8>, origin: &str) -> Value {
         Ok(false) => return refuse("not_people"),
         Err(_) => return refuse("bad_request"),
     }
-    if own_identity_path(&app.state::<Shared>()).is_err() {
+    let Ok(path) = own_identity_path(&app.state::<Shared>()) else {
         return refuse("no_identity");
+    };
+    // The identity is at hand (no passphrase, or unlocked earlier): answer now.
+    let handle = app.clone();
+    let lead = lead_in.clone();
+    let opened = tauri::async_runtime::spawn_blocking(move || {
+        let state = handle.state::<Shared>();
+        match state.identity_at(&path) {
+            Ok(identity) => Some(open_reply(&state, &lead, &identity)),
+            Err(AtvError::IdentityLocked) => None,
+            Err(_) => Some(refuse("no_identity")),
+        }
+    })
+    .await
+    .unwrap_or_else(|_| Some(refuse("bad_request")));
+    if let Some(reply) = opened {
+        return reply;
     }
+    // Locked with a passphrase: the app asks for it, then answers.
     let id = NEXT_ID.fetch_add(1, Ordering::SeqCst);
     let (reply, wait) = tokio::sync::oneshot::channel();
     // The same video asking again (its page reloaded): the older requests
@@ -207,6 +227,25 @@ async fn unlock(app: &AppHandle, lead_in: Vec<u8>, origin: &str) -> Value {
             let _ = app.emit("live-request-closed", json!({ "id": id }));
             refuse("timeout")
         }
+    }
+}
+
+/// The answer for a video opened with this identity: its file key, or why not.
+fn open_reply(state: &Shared, lead_in: &[u8], identity: &atv_core::Identity) -> Value {
+    match LiveSession::open(lead_in, None, Some(identity)) {
+        Ok(session) => {
+            let signer = session.signer();
+            let (contact, _) = contact_status(state, signer);
+            json!({
+                "ok": true,
+                "fileKey": BASE64.encode(session.file_key()),
+                "signer": signer.name,
+                "fingerprint": signer.fingerprint,
+                "contact": contact,
+            })
+        }
+        Err(AtvError::NotARecipient) => refuse("not_recipient"),
+        Err(_) => refuse("bad_request"),
     }
 }
 

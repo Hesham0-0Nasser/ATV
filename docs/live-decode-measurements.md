@@ -164,3 +164,5 @@ With the development ATV app running and the helper registered for Chrome, on th
 - **A video for someone else**: with the app switched to another identity and the kept keys forgotten, `LIVE30 PEOPLE` showed only the small "locked for someone else" badge.
 
 Found on the way: the player frame did not appear after a manifest change until the extension's own policy allowed `'wasm-unsafe-eval'`; key storage and native messaging now go through a background service worker; the page script now picks YouTube's main player, not a hover preview; the same video asking again closes the app's older prompts. The repeated frame reloads seen during testing came from the Claude in Chrome tool inspecting the tab (each one matched a tool call), not from YouTube.
+
+**No confirmation** (owner's decision, 16 Dec 2026). The app no longer asks "Open this video in your browser?": when the identity opens the video, the key goes back at once, and with the app closed the helper does the same from the identity file. Checked by the owner: with the app closed and kept keys forgotten, `LIVE30 PEOPLE` just played; with the app open, it just played with no prompt.

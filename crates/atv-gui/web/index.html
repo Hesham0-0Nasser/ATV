@@ -694,17 +694,6 @@
     </div>
   </div>
 
-  <!-- A live video in the browser asks for this identity's key (live decode) -->
-  <div class="scrim" id="live-dialog" hidden>
-    <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="live-title" aria-describedby="live-body">
-      <div class="title" id="live-title">Open this video in your browser?</div>
-      <div class="body" id="live-body"></div>
-      <div class="mono" style="font-size:12px; user-select:text; margin-top:4px" id="live-fp"></div>
-      <div class="hint" id="live-note" style="margin-top:6px">Only this video's key goes to the ATV extension in your browser. Your identity stays here.</div>
-      <div class="actions"><button class="btn" id="live-deny" data-action="live-deny">Don't Open</button><button class="btn primary" id="live-allow" data-action="live-allow">Open in Browser</button></div>
-    </div>
-  </div>
-
   <!-- Confirm dialog -->
   <div class="scrim" id="dialog" hidden>
     <div class="dialog" role="alertdialog" aria-modal="true" aria-labelledby="dialog-title" aria-describedby="dialog-body">

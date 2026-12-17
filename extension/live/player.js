@@ -267,7 +267,7 @@ function lockText(error, detail) {
 function askApp() {
   $("unlock-form").hidden = true;
   $("ask-again").hidden = true;
-  lockText("", "Asking the ATV app on this computer. Confirm there to watch.");
+  lockText("", "Opening with your identity…");
   log(`asking the ATV app (${leadIn.length} bytes)`);
   background({ type: "atv-native", payload: { op: "unlock", leadIn: ATVKeys.b64(leadIn) } }, 200000).then(
     (reply) => onAppAnswer(reply.answer, reply.error),
@@ -305,6 +305,7 @@ function onAppAnswer(answer, error) {
       denied: ["You chose not to open this video."],
       timeout: ["The ATV app got no answer in time."],
       no_identity: ["Set up your identity in the ATV app first (Settings, My identity)."],
+      identity_locked: ["Your identity has a passphrase. Open the ATV app and unlock it, then ask again."],
       app_closed: ["Open the ATV app on this computer, then ask again."],
     };
     lockText(...(texts[answer.error] || ["The ATV app could not open this video."]));
