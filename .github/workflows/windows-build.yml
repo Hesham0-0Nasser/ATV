@@ -1,0 +1,47 @@
+# Builds the Windows release files with scripts/build-windows.ps1 on GitHub's
+# Windows machines (owner's choice, 19 Dec 2026):
+#   ATV_<version>_x64-setup.exe, ATV_<version>_x64-portable.zip, SHA256SUMS.txt
+# They are kept as a workflow artifact; publishing a release stays manual.
+name: Windows build
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+    branches: [main]
+    paths: [".github/workflows/windows-build.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install the Tauri CLI
+        run: cargo install tauri-cli --version "^2" --locked
+
+      - name: Build
+        shell: pwsh
+        run: ./scripts/build-windows.ps1
+
+      - name: Checksums
+        shell: pwsh
+        run: |
+          Get-ChildItem dist -File | ForEach-Object {
+            "{0}  {1}" -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.Name
+          } | Set-Content -Encoding ascii dist/SHA256SUMS.txt
+          Get-Content dist/SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: atv-windows
+          path: dist/*
+          if-no-files-found: error
