@@ -14,7 +14,9 @@ repository.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-atv-core = { workspace = true, default-features = false }
+# A path, not the workspace entry: a workspace dependency with default
+# features cannot be narrowed by a member (an error with newer Cargo).
+atv-core = { path = "../atv-core", default-features = false }
 chacha20poly1305.workspace = true
 sha2.workspace = true
 
