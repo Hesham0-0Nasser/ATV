@@ -7,6 +7,7 @@
 mod commands;
 mod files;
 mod jobs;
+mod live_link;
 mod messages;
 mod platform;
 mod social;
@@ -66,6 +67,8 @@ fn main() {
             social::signer_status,
             social::add_signer,
             social::dismiss_signer,
+            live_link::live_request_view,
+            live_link::answer_live_request,
             commands::start_encode,
             commands::cancel_job,
             commands::pick_video,
@@ -87,6 +90,8 @@ fn main() {
             commands::open_tool_page,
         ])
         .setup(|app| {
+            // The browser extension's way to the identity (live decode).
+            live_link::start(app.handle().clone());
             // Downloads from an earlier run are not needed any more.
             if let Some(places) = &app.state::<Shared>().locations {
                 let folder = places.downloads.clone();

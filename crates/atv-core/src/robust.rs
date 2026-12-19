@@ -95,7 +95,25 @@ pub(crate) struct FrameTag {
     pub index: u32,
     /// The frame belongs to the final group.
     pub last_group: bool,
+    /// Live videos only: where the frame's group belongs (spec 5.4e).
+    pub live: Option<LiveTag>,
 }
+
+/// The live part of a frame tag, in the tag's reserved bytes: byte 5 is
+/// `L`, bytes 6-9 the segment number (little-endian), byte 10 the group's
+/// kind, byte 11 its number within the segment or the lead-in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LiveTag {
+    pub segment: u32,
+    pub kind: u8,
+    pub group: u8,
+}
+
+/// Live group kinds.
+pub(crate) const LIVE_DATA: u8 = 0;
+pub(crate) const LIVE_PARITY: u8 = 1;
+pub(crate) const LIVE_LEAD_IN: u8 = 2;
+const LIVE_MARK: u8 = b'L';
 
 /// Format version 2's error correction (spec 5.4).
 ///
@@ -216,6 +234,7 @@ impl GroupCodec {
             let tag = tag_bytes(FrameTag {
                 index: first_index.wrapping_add(f as u32),
                 last_group,
+                live: None,
             });
             let codeword = self.tag_encoder.encode(&tag);
             for (byte, &position) in codeword.iter().zip(&self.tag_positions) {
@@ -374,6 +393,18 @@ impl LdpcGroupCodec {
         last_group: bool,
         frames: &mut [Vec<u8>],
     ) {
+        self.protect_tagged(block, first_index, last_group, None, frames);
+    }
+
+    /// [`LdpcGroupCodec::protect`] with a live tag in every frame.
+    pub(crate) fn protect_tagged(
+        &self,
+        block: &[u8],
+        first_index: u32,
+        last_group: bool,
+        live: Option<LiveTag>,
+        frames: &mut [Vec<u8>],
+    ) {
         debug_assert_eq!(block.len(), self.block_len());
         debug_assert_eq!(frames.len(), GROUP_FRAMES);
         for frame in frames.iter_mut() {
@@ -393,6 +424,7 @@ impl LdpcGroupCodec {
             let tag = tag_bytes(FrameTag {
                 index: first_index.wrapping_add(f as u32),
                 last_group,
+                live,
             });
             let codeword = self.tag_encoder.encode(&tag);
             for (byte, &position) in codeword.iter().zip(&self.tag_positions) {
@@ -580,6 +612,12 @@ fn tag_bytes(tag: FrameTag) -> [u8; TAG_LEN] {
     let mut bytes = [0u8; TAG_LEN];
     bytes[0..4].copy_from_slice(&tag.index.to_le_bytes());
     bytes[4] = if tag.last_group { TAG_LAST_GROUP } else { 0 };
+    if let Some(live) = tag.live {
+        bytes[5] = LIVE_MARK;
+        bytes[6..10].copy_from_slice(&live.segment.to_le_bytes());
+        bytes[10] = live.kind;
+        bytes[11] = live.group;
+    }
     let crc = crc32fast::hash(&bytes[0..12]);
     bytes[12..16].copy_from_slice(&crc.to_le_bytes());
     bytes
@@ -590,12 +628,29 @@ fn read_tag_bytes(bytes: &[u8]) -> Option<FrameTag> {
         Some(u32::from_le_bytes(bytes.get(range)?.try_into().ok()?))
     };
     let head = bytes.get(0..12)?;
-    if crc32fast::hash(head) != four(12..16)? || head.get(5..12)?.iter().any(|b| *b != 0) {
+    if crc32fast::hash(head) != four(12..16)? {
         return None;
     }
+    let live = if *head.get(5)? == LIVE_MARK {
+        let kind = *head.get(10)?;
+        if kind > LIVE_LEAD_IN {
+            return None;
+        }
+        Some(LiveTag {
+            segment: four(6..10)?,
+            kind,
+            group: *head.get(11)?,
+        })
+    } else {
+        if head.get(5..12)?.iter().any(|b| *b != 0) {
+            return None;
+        }
+        None
+    };
     Some(FrameTag {
         index: four(0..4)?,
         last_group: bytes.get(4)? & TAG_LAST_GROUP != 0,
+        live,
     })
 }
 
@@ -648,7 +703,8 @@ mod group_tests {
                     codec.read_tag(frame),
                     Some(FrameTag {
                         index: 30 + f as u32,
-                        last_group: true
+                        last_group: true,
+                        live: None,
                     })
                 );
             }

@@ -3,6 +3,8 @@
 //! Passwords are read from a prompt or from standard input, never from an
 //! argument, because arguments are visible to other programs.
 
+mod native_host;
+
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -191,6 +193,36 @@ struct EncodeArgs {
         conflicts_with_all = ["no_encrypt", "password", "password_stdin", "key_file", "to"]
     )]
     anyone_after_date: bool,
+    /// Make a live video from one video file: AV1 and Opus in 2-second
+    /// segments, which the ATV browser extension plays inside YouTube. It must
+    /// be locked (--to, or a password or key file) and signed (--sign). Needs
+    /// an ffmpeg with SVT-AV1 (gyan.dev's full build)
+    #[arg(
+        long,
+        conflicts_with_all = ["no_encrypt", "older_format", "av1", "smallest", "no_compress", "fps", "no_verify", "open_after"]
+    )]
+    live: bool,
+    /// Live videos: safe (8 x 8 blocks, 480p inside), standard (4 x 4, 720p
+    /// inside) or high (4 x 4 at 60 frames a second, 1080p inside)
+    #[arg(long, value_enum, default_value = "standard", requires = "live")]
+    tier: TierArg,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum TierArg {
+    Safe,
+    Standard,
+    High,
+}
+
+impl From<TierArg> for atv_core::live::Tier {
+    fn from(tier: TierArg) -> Self {
+        match tier {
+            TierArg::Safe => atv_core::live::Tier::Safe,
+            TierArg::Standard => atv_core::live::Tier::Standard,
+            TierArg::High => atv_core::live::Tier::High,
+        }
+    }
 }
 
 #[derive(Args)]
@@ -297,6 +329,16 @@ impl From<ResolutionArg> for Resolution {
 }
 
 fn main() -> ExitCode {
+    // Started by Chrome as the ATV extension's helper (live decode).
+    if let Some(origin) = std::env::args()
+        .nth(1)
+        .filter(|arg| arg.starts_with("chrome-extension://"))
+    {
+        return match native_host::run(&origin) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(_) => ExitCode::FAILURE,
+        };
+    }
     let cli = Cli::parse();
     let cancel = CancelToken::new();
     let on_ctrl_c = cancel.clone();
@@ -551,7 +593,81 @@ fn ask_new_password(with_key_file: bool) -> Result<SecretString, AtvError> {
     Ok(SecretString::new(first))
 }
 
+/// `atv encode --live`: a live video from one video file (spec 5.4e).
+fn encode_live(args: EncodeArgs, tools: FfmpegTools, cancel: &CancelToken) -> Result<(), AtvError> {
+    let [input] = args.inputs.as_slice() else {
+        return Err(AtvError::InvalidInput {
+            message: "a live video is made from exactly one video file".to_string(),
+        });
+    };
+    let Some(sign) = args.sign.as_deref() else {
+        return Err(AtvError::InvalidInput {
+            message: "a live video must be signed: add --sign your.atvid".to_string(),
+        });
+    };
+    let recipients = args
+        .to
+        .iter()
+        .map(|path| atv_core::read_public_identity(path))
+        .collect::<Result<Vec<_>, _>>()?;
+    let sign_with = open_identity(sign)?;
+    let protection = if recipients.is_empty() {
+        let password = if args.password_stdin {
+            Some(password_from_stdin()?)
+        } else if args.password || args.key_file.is_none() {
+            Some(ask_new_password(args.key_file.is_some())?)
+        } else {
+            None
+        };
+        Some(Protection {
+            password,
+            key_file: args.key_file,
+        })
+    } else {
+        None
+    };
+    let options = atv_core::live::LiveOptions {
+        input: input.clone(),
+        output: args.output,
+        tier: args.tier.into(),
+        protection,
+        recipients,
+        sign_with,
+        tools,
+    };
+    let mut progress = ProgressLine::new();
+    let result = atv_core::live::encode_live(&options, |event| progress.show(&event), cancel);
+    progress.clear();
+    let report = result?;
+    println!("Created live video {}", report.output.display());
+    println!(
+        "  {} segments of 2 s, {} frames, {} of video",
+        group_digits(u64::from(report.segments)),
+        group_digits(report.frames),
+        human_bytes(report.file_bytes),
+    );
+    println!(
+        "  inside: {}x{} AV1, {} long; largest segment {} of {} room ({} encode{})",
+        report.inner_width,
+        report.inner_height,
+        clock(report.seconds),
+        human_bytes(report.largest_segment),
+        human_bytes(report.segment_room),
+        report.encodes,
+        if report.encodes == 1 { "" } else { "s" },
+    );
+    println!(
+        "  signed as {} ({})",
+        options.sign_with.name(),
+        options.sign_with.public()?.fingerprint()
+    );
+    Ok(())
+}
+
 fn encode(args: EncodeArgs, tools: FfmpegTools, cancel: &CancelToken) -> Result<(), AtvError> {
+    if args.live {
+        return encode_live(args, tools, cancel);
+    }
     let mode = args.mode();
     let recipients = args
         .to
@@ -896,12 +1012,19 @@ fn print_info(video: &Path, info: &VideoInfo) {
         );
     }
     println!("Compressed:  {}", yes_no(info.compressed));
-    if info.format_version >= 5 {
+    if info.live {
+        println!("File list:   no (a live video holds one video)");
+    } else if info.format_version >= 5 {
         println!("File list:   yes (atv list shows it; atv decode --only restores part)");
     } else {
         println!(
             "File list:   no (format {}: restored whole)",
             info.format_version
+        );
+    }
+    if info.live {
+        println!(
+            "Live video:  yes (restoring it gives back its video; the ATV extension plays it on YouTube)"
         );
     }
     if info.signed {

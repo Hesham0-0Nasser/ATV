@@ -2212,18 +2212,24 @@ fn tool_row(
                 _ => {}
             }
             if let Some(newest) = &newest {
-                match atv_core::is_newer(newest, &version) {
+                match atv_core::wants_update(tool, newest, &version) {
                     Some(true) => {
                         row.state = "update";
                         row.action = Some("update");
-                        row.note = format!(
-                            "Version {newest} is out. ATV installs it as its own copy; {} is not changed.",
-                            if row.source == "ATV's copy" {
-                                "nothing else"
-                            } else {
-                                "your copy"
-                            }
-                        );
+                        let untouched = if row.source == "ATV's copy" {
+                            "nothing else"
+                        } else {
+                            "your copy"
+                        };
+                        row.note = if atv_core::is_newer(newest, &version) == Some(true) {
+                            format!(
+                                "Version {newest} is out. ATV installs it as its own copy; {untouched} is not changed."
+                            )
+                        } else {
+                            format!(
+                                "ATV now uses ffmpeg's full build, which adds the SVT-AV1 video encoder. ATV installs it as its own copy; {untouched} is not changed."
+                            )
+                        };
                     }
                     Some(false) => row.state = "ok",
                     None => {

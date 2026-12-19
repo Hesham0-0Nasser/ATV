@@ -1,0 +1,5 @@
+# WebAssembly build of atv-core (live decode, no default features). Decoding
+# needs no randomness, so getrandom's "unsupported" backend is chosen: any
+# call fails with an error rather than returning weak or fixed bytes.
+[target.wasm32-unknown-unknown]
+rustflags = ['--cfg', 'getrandom_backend="unsupported"']

@@ -43,12 +43,17 @@ impl Slot {
     }
 }
 
+/// Bytes of a time lock slot's body: chain hash (32), round (8) and a tlock
+/// ciphertext (128). Kept here, not in `timelock`, because the WebAssembly
+/// build reads slot blocks but leaves out time capsules.
+pub(crate) const TIME_LOCK_LEN: usize = 32 + 8 + 96 + 16 + 16;
+
 /// The body length each known slot type must have.
 fn body_len(kind: u8) -> Option<usize> {
     match kind {
         TYPE_PERSON => Some(crate::identity::STANZA_LEN),
         TYPE_PASSWORD => Some(crate::crypto::PASSWORD_SLOT_LEN),
-        TYPE_TIME_LOCK => Some(crate::timelock::SLOT_LEN),
+        TYPE_TIME_LOCK => Some(TIME_LOCK_LEN),
         _ => None,
     }
 }

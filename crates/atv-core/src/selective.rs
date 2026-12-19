@@ -586,6 +586,11 @@ impl Opened {
     ) -> Result<Self, AtvError> {
         let mut source = video.frames_from(0)?;
         let (mut frames, header, raw) = FrameReader::open(&mut source, resolution, ctx)?;
+        if header.live {
+            return Err(AtvError::invalid(
+                "This is a live video: it has no list of files. Restore it whole to get its video back",
+            ));
+        }
         if !header.indexed() {
             return Err(AtvError::invalid(
                 "This video was made before ATV kept a list of files, so it can only be restored whole",

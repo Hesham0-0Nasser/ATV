@@ -372,6 +372,9 @@ pub struct VideoInfo {
     pub recipients: u8,
     /// The video carries a signature (who signed it is only visible after opening it).
     pub signed: bool,
+    /// A live video (spec 5.4e): restoring it gives back its inner video,
+    /// and the ATV browser extension plays it from YouTube.
+    pub live: bool,
     /// Name of the video codec, as ffprobe reports it.
     pub codec: String,
     /// Length in seconds, if ffprobe could tell.
@@ -401,6 +404,7 @@ pub struct TimeLock {
     pub anyone_after: bool,
 }
 
+#[cfg(feature = "native")]
 impl TimeLock {
     /// A time lock that opens at `time` (Unix seconds), checked to be in the
     /// future and at most [`crate::MAX_YEARS_AHEAD`] years away.

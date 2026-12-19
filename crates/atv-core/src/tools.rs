@@ -6,8 +6,10 @@
 //! This module asks each project's **official** release channel for its
 //! newest version and installs it into ATV's own tools folder:
 //!
-//! - ffmpeg (Windows): the gyan.dev "release essentials" build, the Windows
-//!   build ffmpeg.org links to, checked against gyan.dev's SHA-256 file.
+//! - ffmpeg (Windows): the gyan.dev "release full" build, the Windows build
+//!   ffmpeg.org links to, checked against gyan.dev's SHA-256 file. The full
+//!   build (a .7z) has the SVT-AV1 encoder that live videos need; the
+//!   "essentials" zip ATV used before does not (owner's choice, 16 Dec 2026).
 //! - yt-dlp: the single-file program from the yt-dlp GitHub release,
 //!   checked against the release's `SHA2-256SUMS`.
 //! - Deno: the zip from the Deno GitHub release, checked against its
@@ -199,7 +201,7 @@ pub fn latest_release(tool: Tool) -> Result<Option<Release>, AtvError> {
                     detail: "gyan.dev gave an unexpected version number".to_string(),
                 });
             }
-            let file_name = format!("ffmpeg-{version}-essentials_build.zip");
+            let file_name = format!("ffmpeg-{version}-full_build.7z");
             let url = format!("https://www.gyan.dev/ffmpeg/builds/packages/{file_name}");
             Release {
                 tool,
@@ -383,6 +385,8 @@ fn install_from(
             out.sync_all()?;
             staged.push((temporary, folder.join(&wanted)));
         }
+    } else if release.file_name.ends_with(".7z") {
+        staged = extract_7z(release, partial, folder)?;
     } else {
         let wanted = program_file(release.tool.programs().first().copied().unwrap_or("tool"));
         let temporary = folder.join(format!(".{wanted}.new"));
@@ -421,6 +425,76 @@ fn install_from(
         .ok_or_else(|| AtvError::ToolInstallFailed {
             detail: "nothing was installed".to_string(),
         })
+}
+
+/// Take the tool's programs out of a .7z (gyan.dev's full ffmpeg build), each
+/// under a temporary name in `folder`. Entries are matched by file name, as
+/// in a zip; nothing else in the archive is written.
+fn extract_7z(
+    release: &Release,
+    archive: &Path,
+    folder: &Path,
+) -> Result<Vec<(PathBuf, PathBuf)>, AtvError> {
+    let wanted: Vec<String> = release
+        .tool
+        .programs()
+        .iter()
+        .map(|p| program_file(p))
+        .collect();
+    let mut found = vec![false; wanted.len()];
+    // The crate wants a destination folder even though nothing is written there.
+    let scratch = folder.join(".7z-unused");
+    // gyan.dev's full build unpacks to about 600 MB in a few hundred entries.
+    let limits = sevenz_rust2::ExtractLimits::new()
+        .max_total_size(2 * 1024 * 1024 * 1024)
+        .max_entries(10_000);
+    let result = sevenz_rust2::decompress_with_extract_fn_and_limits(
+        File::open(archive)?,
+        &scratch,
+        limits,
+        |entry, reader, _| {
+            if entry.is_directory() {
+                return Ok(true);
+            }
+            let name = entry.name().rsplit(['/', '\\']).next().unwrap_or_default();
+            if let Some(index) = wanted.iter().position(|w| w == name)
+                && let Some(seen) = found.get_mut(index)
+                && !*seen
+            {
+                let temporary = folder.join(format!(".{name}.new"));
+                let mut out = File::create(&temporary)?;
+                io::copy(reader, &mut out)?;
+                out.sync_all()?;
+                *seen = true;
+            }
+            Ok(true)
+        },
+    );
+    let _ = fs::remove_dir_all(&scratch);
+    result.map_err(|error| AtvError::ToolInstallFailed {
+        detail: format!("{} could not be opened: {error}", release.file_name),
+    })?;
+    let mut staged = Vec::new();
+    for (name, seen) in wanted.iter().zip(&found) {
+        if !seen {
+            return Err(AtvError::ToolInstallFailed {
+                detail: format!("{name} was not in {}", release.file_name),
+            });
+        }
+        staged.push((folder.join(format!(".{name}.new")), folder.join(name)));
+    }
+    Ok(staged)
+}
+
+/// Whether ATV should offer to replace this installed version: a newer
+/// release, or (for ffmpeg) an "essentials" build, which lacks the SVT-AV1
+/// encoder that ATV's full build has. `None` when the versions cannot be
+/// compared and nothing else says to update.
+pub fn wants_update(tool: Tool, latest: &str, installed: &str) -> Option<bool> {
+    if tool == Tool::Ffmpeg && installed.contains("essentials") {
+        return Some(true);
+    }
+    is_newer(latest, installed)
 }
 
 /// Stream a download to `path`, hashing as it goes. Returns the SHA-256.
@@ -551,6 +625,55 @@ pub fn program_version(tool: Tool, program: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Opt-in: unpack a real gyan.dev full build already on disk.
+    /// `ATV_TEST_FFMPEG_7Z=<path to ffmpeg-…-full_build.7z> cargo test -p atv-core full_build -- --ignored`
+    #[test]
+    #[ignore = "needs a downloaded ffmpeg full build (ATV_TEST_FFMPEG_7Z)"]
+    fn the_full_build_7z_gives_ffmpeg_and_ffprobe_with_svt_av1() {
+        let archive = PathBuf::from(std::env::var("ATV_TEST_FFMPEG_7Z").unwrap());
+        let folder = tempfile::tempdir().unwrap();
+        let release = Release {
+            tool: Tool::Ffmpeg,
+            version: "test".to_string(),
+            url: String::new(),
+            checksum_url: String::new(),
+            file_name: "ffmpeg-full_build.7z".to_string(),
+        };
+        let staged = extract_7z(&release, &archive, folder.path()).unwrap();
+        assert_eq!(staged.len(), 2);
+        for (temporary, _) in &staged {
+            assert!(fs::metadata(temporary).unwrap().len() > 1_000_000);
+        }
+        let ffmpeg = &staged[0].0;
+        let exe = folder.path().join("check-ffmpeg.exe");
+        fs::rename(ffmpeg, &exe).unwrap();
+        let out = Command::new(&exe)
+            .args(["-hide_banner", "-encoders"])
+            .output()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&out.stdout).contains("libsvtav1"));
+    }
+
+    #[test]
+    fn essentials_builds_are_offered_the_full_build() {
+        assert_eq!(
+            wants_update(Tool::Ffmpeg, "9.1", "9.1-essentials_build-www.gyan.dev"),
+            Some(true)
+        );
+        assert_eq!(
+            wants_update(Tool::Ffmpeg, "9.1", "9.1-full_build-www.gyan.dev"),
+            Some(false)
+        );
+        assert_eq!(
+            wants_update(Tool::Ffmpeg, "9.1", "9.0.2-full_build-www.gyan.dev"),
+            Some(true)
+        );
+        assert_eq!(
+            wants_update(Tool::YtDlp, "2026.12.06", "2026.12.06"),
+            Some(false)
+        );
+    }
 
     #[test]
     fn checksums_are_read_in_every_official_form() {

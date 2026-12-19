@@ -33,9 +33,10 @@ use crate::crypto::{KEY_LEN, Key};
 use crate::error::AtvError;
 
 /// Bytes of a time lock slot's body: chain hash, round, tlock ciphertext.
-pub(crate) const SLOT_LEN: usize = 32 + 8 + CIPHERTEXT_LEN;
+pub(crate) const SLOT_LEN: usize = crate::format::slots::TIME_LOCK_LEN;
 /// A tlock ciphertext for a chain that signs in G1: U in G2 (96), V, W (16 each).
 const CIPHERTEXT_LEN: usize = 96 + 16 + 16;
+const _: () = assert!(SLOT_LEN == 32 + 8 + CIPHERTEXT_LEN);
 /// The time secret: tlock encrypts 16 bytes.
 const SECRET_LEN: usize = 16;
 /// A compressed G1 point: a quicknet beacon signature.
