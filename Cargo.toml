@@ -56,6 +56,9 @@ zxcvbn = { version = "3.1.1", default-features = false }
 # Windows only: give identity files an access list that names only their owner.
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Threading"] }
 zip = { version = "9.5.1", default-features = false, features = ["deflate"] }
+# Opening gyan.dev's "full" ffmpeg build, which is only offered as a .7z
+# (owner's choice, 16 Dec 2026: it has the SVT-AV1 encoder live decode needs).
+sevenz-rust2 = { version = "0.28.0", default-features = false, features = ["util"] }
 
 # Tests run in the dev profile. The pixel loops and the hashing are far too
 # slow without optimisation, so keep a little for our code and full

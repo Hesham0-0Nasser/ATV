@@ -96,7 +96,7 @@ pub use selective::list;
 #[cfg(feature = "native")]
 pub use tools::{
     Release, Tool, install as install_tool, is_newer, latest_release, managed_program,
-    program_file, program_version,
+    program_file, program_version, wants_update,
 };
 pub use types::{
     CancelToken, Cell, DecodeOptions, DecodeReport, EncodeOptions, EncodeReport, Estimate, Event,
