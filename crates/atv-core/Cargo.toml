@@ -28,6 +28,12 @@ thiserror.workspace = true
 unicode-normalization.workspace = true
 x25519-dalek.workspace = true
 ureq = { workspace = true, optional = true }
+tlock = { workspace = true, optional = true }
+ark-bls12-381 = { workspace = true, optional = true }
+ark-ec = { workspace = true, optional = true }
+ark-ff = { workspace = true, optional = true }
+ark-serialize = { workspace = true, optional = true }
+sha2-010 = { workspace = true, optional = true }
 zeroize.workspace = true
 sevenz-rust2 = { workspace = true, optional = true }
 zip = { workspace = true, optional = true }
@@ -38,11 +44,23 @@ zxcvbn = { workspace = true, optional = true }
 # Everything the desktop app and the CLI use. Without it, atv-core builds for
 # WebAssembly (live decode, docs/LIVE_DECODE_PLAN step 2): no zstd (C code),
 # no downloads (ureq pulls in ring, C code; sevenz-rust2 only unpacks them),
-# no zxcvbn (browser glue code),
-# so no password strength check, no whole-video encode or
-# decode, file lists, tool manager or YouTube downloads.
+# no zxcvbn (browser glue code), no time capsules (tlock and the ark crates,
+# which fetch drand beacons), so no password strength check, no whole-video
+# encode or decode, file lists, tool manager or YouTube downloads.
 default = ["native"]
-native = ["dep:zstd", "dep:ureq", "dep:zip", "dep:zxcvbn", "dep:sevenz-rust2"]
+native = [
+    "dep:zstd",
+    "dep:ureq",
+    "dep:zip",
+    "dep:zxcvbn",
+    "dep:sevenz-rust2",
+    "dep:tlock",
+    "dep:ark-bls12-381",
+    "dep:ark-ec",
+    "dep:ark-ff",
+    "dep:ark-serialize",
+    "dep:sha2-010",
+]
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true

@@ -1,4 +1,4 @@
-// ATV live: the part that runs in YouTube's page (spec 5.4d, build plan
+// ATV live: the part that runs in YouTube's page (spec 5.4e, build plan
 // step 4). It is kept small and generic, so it rarely changes:
 //
 // - it reads the cells of frames YouTube shows (GPU reader in reader.js) and

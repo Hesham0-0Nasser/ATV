@@ -309,7 +309,7 @@ The maintainer asked to "build format v5" with the index idea (15 Dec 2026). The
 
 **Header.** Byte 9 is the number of slots (0 to 64), bytes 59-90 the **key commitment** (below), flags bit 6 says "version 5 body with a file list". Bit 4 (people) and bit 5 (signed) keep their meaning. The checks: version 5 exactly when bit 6 is set; slots exactly when encrypted; the commitment is zero when not encrypted.
 
-**Slot block.** After the two header frames, before the sealed body, unencrypted: `"ATVS"`, slot count, 3 zero bytes, then each slot as type (1 person, 2 password and/or key file; 3 time lock and 4 share are reserved), group (0), body length (u16 LE) and body. A person slot is the version 4 stanza (6.5) unchanged; a password slot is the file key sealed (32 + 16 bytes) under a key from the password and/or key file (label `"ATV v5 password slot"`). Every slot wraps the **same random file key**. The stream key is `HKDF-SHA256(salt = header salt, ikm = file key, info = "ATV v5 stream key")`.
+**Slot block.** After the two header frames, before the sealed body, unencrypted: `"ATVS"`, slot count, 3 zero bytes, then each slot as type (1 person, 2 password and/or key file, 3 time lock (5.4d); 4 share is reserved), group (0, or 1 for a time lock, 5.4d), body length (u16 LE) and body. A person slot is the version 4 stanza (6.5) unchanged; a password slot is the file key sealed (32 + 16 bytes) under a key from the password and/or key file (label `"ATV v5 password slot"`). Every slot wraps the **same random file key** (a time capsule changes this, 5.4d). The stream key is `HKDF-SHA256(salt = header salt, ikm = file key, info = "ATV v5 stream key")`.
 
 **Key commitment.** `HKDF-SHA256(salt = header salt, ikm = file key, info = "ATV v5 key commitment" ‖ nonce prefix)`, 32 bytes in the header. A slot that opens to a key with another commitment is refused (`Corrupt`), so two slots cannot hand two people two different videos.
 
@@ -347,9 +347,37 @@ Z (the tar in pieces + seek table) ‖ file list (zstd) ‖ signature (8,979 byt
 
 **Core API.** `list(&ListOptions, on_event, cancel) -> FileList { entries: Vec<ListedEntry { path, kind, size, modified, duplicate_of, sha256 }>, files, total_bytes, signer }`; `DecodeOptions.only: Vec<String>`; `EncodeOptions.older_format: bool`; a video has a file list when `VideoInfo.format_version` is 5.
 
-### 5.4d Live videos (16 Dec 2026)
+### 5.4d Time capsules: a video that opens on a date (15 Dec 2026)
 
-A live video holds one ordinary video, re-encoded so the ATV browser extension can play it inside YouTube's page while YouTube plays the ATV video (the plan and the owner's five decisions are in the live decode plan). It is a format 5 Robust video with **header byte 5 = 3** (2 stays reserved for the camera's Screen mode). The frames are format 3 Robust frames, unchanged; only what the groups carry is new. A live video is **always locked and signed** (owner's decision 1): the header check refuses a live header that is not encrypted and signed, and the encoder refuses to make one.
+The maintainer asked to "spec and build" the time capsule idea (15 Dec 2026). The design is the Claude Doc "ATV time capsule: spec". His earlier choice ("Go with 3", 14 Dec) holds: by default the time lock is **combined** with the usual lock (password and/or key file, or people), so both are needed; "anyone after the date" is a second choice that comes with a warning. Picks used: the drand **quicknet** beacon; times to the minute in local time; a warning past 5 years and a refusal past 50; the beacon fetched by ATV or given by hand (`--beacon`); `--anyone-after-date` as a flag with a printed warning; the `tlock` crate (0.0.10) to encrypt, with ATV's own beacon check and decrypt.
+
+**Timelock encryption.** drand quicknet (League of Entropy; chain hash `52db9ba7…0c84e971`, genesis 1,692,803,367, a round every 3 s) publishes a BLS12-381 signature on `SHA-256(round as u64 big-endian)` for each round, in G1, under a fixed public key in G2 (`83cf0f28…5ece45a`, compiled in). Identity-based encryption to "round r" (Boneh-Franklin, as tlock and drand's tlock-rs do) can be opened only with that round's signature, which does not exist before its time. ATV encrypts a random 16-byte **time secret** `T` this way: ciphertext `U` (G2, 96 bytes) ‖ `V` (16) ‖ `W` (16).
+
+**Slot.** Type 3, body 168 bytes: chain hash (32) ‖ round (u64 LE) ‖ ciphertext (128). The **time key** is `HKDF-SHA256(salt = header salt, ikm = T, info = "ATV v5 time lock")`.
+
+**Unlock rule.** Header byte 10, zero until now, says how the slots open the video (it was already checked to be zero by every format 5 reader, so older builds say "made by a newer version of ATV"; a time lock under rule 0 is refused the same way):
+
+| Byte 10 | Rule | Slots | File key |
+|---|---|---|---|
+| 0 | any slot | as in 5.4c, group 0 | the key a slot wraps |
+| 1 | all groups (time capsule with a lock) | group 0: one password slot or 1-63 person slots; then one time lock slot, last, group 1 | `HKDF-SHA256(salt, group key ‖ time key, info = "ATV v5 all groups")`, where group 0's slots wrap a random **group key** |
+| 2 | time only (anyone after the date) | one time lock slot, group 0, no password or key file | the time key |
+
+The key commitment, the stream key and the body's associated data use the final file key, so nothing else in 5.4c changes, and a signature covers the time slot through the slot block's hash. People and password slots keep their exact format. Strict parsing: rule 1 needs at least 2 slots (exactly 2 with a password), the last a time lock in group 1 and every other slot in group 0; rule 2 needs exactly one slot, a time lock in group 0, and no secret; groups above 1 and rules above 2 are refused.
+
+**Opening.** The time lock is opened **first**: before its date ATV says `TimeLocked { opens_at }` without asking for or using anything else, and nothing is fetched or written. After the date, the beacon comes from `DecodeOptions.beacon`/`ListOptions.beacon` when given, or is fetched from `api.drand.sh`, `api2.drand.sh`, `api3.drand.sh` and `drand.cloudflare.com` in turn (10 s each, `GET /{chain hash}/public/{round}`), else `BeaconUnavailable`. Every signature, fetched or given, is **checked against the compiled-in public key** (a pairing check) before use; a wrong one is `BadBeacon`. ATV decrypts the IBE ciphertext itself (tlock 0.0.10's decrypt panics on a wrong signature and drops trailing zero bytes from the secret); a changed ciphertext fails its check and is `Corrupt`. The round sits in the slot, so changing it breaks the signature check or the commitment.
+
+**Not post-quantum.** The time lock rests on BLS12-381 pairings. Combined with a password or people (rule 1), the files stay protected by those, which are post-quantum, if the time lock is ever broken. "Anyone after the date" (rule 2) has only the time lock: the app and CLI say so. It also relies on drand still running at the date, hence the warning past 5 years.
+
+**Core API.** `EncodeOptions.time_lock: Option<TimeLock { round, anyone_after }>` (`TimeLock::at(unix seconds, anyone_after)` checks the date), `EncodeReport.opens_at`, `VideoInfo.time_lock: Option<TimeLockInfo { opens_at, round, anyone_after }>`, `DecodeOptions.beacon`/`ListOptions.beacon: Option<Vec<u8>>` (48 bytes; `parse_beacon` reads hex), `beacon_address(round)`, and the errors `TimeLocked`, `BeaconUnavailable`, `BadBeacon`. A time capsule needs format 5 (`older_format` refuses it).
+
+**CLI.** `atv encode … --open-after WHEN` (a date, `"2027-06-01 14:30"` in local time, RFC 3339, or `+30d`/`+12h`/`+90m`), with `--anyone-after-date` for rule 2; `atv decode`/`atv list` take `--beacon HEX`; `atv info` shows when it opens and where its beacon can be read. **Desktop app:** a Time capsule card under Protection (date and time picker, "Also needs the lock" or "Anyone can open", which asks to confirm); the Decode screen shows when it opens, keeps Restore off until then, and takes a beacon by hand when offline.
+
+**Tests.** Round 1000 of the real quicknet chain (its signature is public) seals and opens videos in memory with a password, with people (signed, two recipients, an outsider refused) and for anyone; a round 30 years ahead stays locked with nothing fetched or written; wrong beacons, a changed round and every changed ciphertext byte are errors, not panics; tlock's own known answer decrypts. Through the real ffmpeg, a Robust H.264 time capsule with a password lists and restores with round 1000's beacon, and an "anyone" capsule 30 years ahead stays shut. Live fetching from drand could not be tested in the sandbox where this was built (its network blocks drand).
+
+### 5.4e Live videos (16 Dec 2026)
+
+A live video holds one ordinary video, re-encoded so the ATV browser extension can play it inside YouTube's page while YouTube plays the ATV video (the plan and the owner's five decisions are in the live decode plan). It is a format 5 Robust video with **header byte 5 = 3** (2 stays reserved for the camera's Screen mode). The frames are format 3 Robust frames, unchanged; only what the groups carry is new. A live video is **always locked and signed** (owner's decision 1): the header check refuses a live header that is not encrypted and signed, and the encoder refuses to make one. A live video is never a time capsule (5.4d): its unlock rule (byte 10) must be 0, because the live player has no time lock to open; `atv encode --live` refuses `--open-after`. (This section was 5.4d until time capsules, built at the same time, took that number on 19 Dec 2026.)
 
 **Tiers** (1080p, strong repair, 2-second segments): Safe = 8 × 8 blocks, 30 frames a second, 3 data groups per segment, 480p inside, Opus 32 kbit/s mono; **Standard** (the default) = 4 × 4, 30 fps, 3 data groups, 720p inside, Opus 48 kbit/s stereo; High = 4 × 4, 60 fps, 7 data groups, 1080p inside. A segment is (data groups + 1) × 15 frames: 60 at 30 fps, 120 at 60 fps, so it lasts exactly 2 seconds of the ATV video.
 
@@ -876,7 +904,7 @@ atv list <video> [--password-stdin] [--key-file k.atvkey] [--identity me.atvid] 
 atv decode … --only <path or pattern> [--only …]       (restore some files)
 atv encode … --older-format                              (write version 1-4, for older builds)
 atv encode … --no-encrypt --sign me.atvid               (a signed public video)
-atv encode --live <video> -o live.mp4 (--to a.atvpub… | --password-stdin | --key-file k) --sign me.atvid [--tier safe|standard|high]   (5.4d)
+atv encode --live <video> -o live.mp4 (--to a.atvpub… | --password-stdin | --key-file k) --sign me.atvid [--tier safe|standard|high]   (5.4e)
 atv measure <original> <copy>
 ```
 
@@ -939,7 +967,7 @@ Note on `reed-solomon`: it corrects errors at unknown positions, which is what R
 
 `atv-core` has one Cargo feature, `native`, on by default. It brings in the crates that cannot build for WebAssembly or need browser glue: `zstd` (C code), `ureq` (through `ring`, C code), `zip` and `zxcvbn` (which pulls in `wasm-bindgen` on WebAssembly). With `--no-default-features` the crate builds for `wasm32-unknown-unknown` without the whole-video encoder and decoder, file lists, the damage lab, the tool manager and downloads; `password_strength` then rates every password too weak. `.cargo/config.toml` sets getrandom's `unsupported` backend for that target, so any request for random bytes fails with an error instead of returning weak ones; decoding needs none.
 
-`atv_core::live` holds what the browser extension needs from the core and compiles in both builds (the live format itself, 5.4d, is in `live_format.rs` and `live_stream.rs`, also in both builds; making a live video with ffmpeg, `live_encode.rs`, needs `native`): `GroupReader` (repair one group of 15 format 3 Robust frames from cell confidences, and read a frame's tag), `argon2id_key` (ATV's Argon2id settings), `verify_signature`, and `sign_with_secret` (deterministic test signatures). `crates/atv-wasm` wraps it in plain C-style exports (`atv_alloc`, `atv_group_recover`, `atv_read_tag`, `atv_argon2id`, `atv_seal`, `atv_open`, `atv_sha256`, `atv_verify`, …), with no `wasm-bindgen`: the module has no imports at all. Build: `cargo build -p atv-wasm --release --target wasm32-unknown-unknown`. Measurements are in `docs/live-decode-measurements.md`.
+`atv_core::live` holds what the browser extension needs from the core and compiles in both builds (the live format itself, 5.4e, is in `live_format.rs` and `live_stream.rs`, also in both builds; making a live video with ffmpeg, `live_encode.rs`, needs `native`): `GroupReader` (repair one group of 15 format 3 Robust frames from cell confidences, and read a frame's tag), `argon2id_key` (ATV's Argon2id settings), `verify_signature`, and `sign_with_secret` (deterministic test signatures). `crates/atv-wasm` wraps it in plain C-style exports (`atv_alloc`, `atv_group_recover`, `atv_read_tag`, `atv_argon2id`, `atv_seal`, `atv_open`, `atv_sha256`, `atv_verify`, …), with no `wasm-bindgen`: the module has no imports at all. Build: `cargo build -p atv-wasm --release --target wasm32-unknown-unknown`. Measurements are in `docs/live-decode-measurements.md`.
 
 ## 12. Testing
 

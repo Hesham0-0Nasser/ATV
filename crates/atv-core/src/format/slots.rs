@@ -3,10 +3,11 @@
 //!
 //! The block follows the header frames, ahead of the sealed body, and is not
 //! encrypted: `ATVS`, the slot count, 3 zero bytes, then each slot as type,
-//! group (0 in v5), body length (u16, little-endian) and body.
+//! group, body length (u16, little-endian) and body. The group is 0 except
+//! for a combined time capsule's time lock slot, which is group 1 (spec 5.4d).
 
 use crate::error::AtvError;
-use crate::format::header::{Header, MAX_SLOTS};
+use crate::format::header::{Header, MAX_SLOTS, RULE_ALL_GROUPS, RULE_ANY_SLOT, RULE_TIME_ONLY};
 
 const MAGIC: &[u8; 4] = b"ATVS";
 /// Bytes before the first slot.
@@ -18,7 +19,7 @@ pub(crate) const SLOT_HEADER_LEN: usize = 4;
 pub(crate) const TYPE_PERSON: u8 = 1;
 /// A password and/or key file.
 pub(crate) const TYPE_PASSWORD: u8 = 2;
-/// Reserved for a time lock (spec "Room for later").
+/// A time lock (spec 5.4d): a drand round and a tlock ciphertext.
 pub(crate) const TYPE_TIME_LOCK: u8 = 3;
 /// Reserved for a share of a 2-of-3 split.
 pub(crate) const TYPE_SHARE: u8 = 4;
@@ -27,14 +28,32 @@ pub(crate) const TYPE_SHARE: u8 = 4;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Slot {
     pub kind: u8,
+    pub group: u8,
     pub body: Vec<u8>,
 }
+
+impl Slot {
+    /// A slot in group 0, the usual group.
+    pub(crate) fn new(kind: u8, body: Vec<u8>) -> Self {
+        Slot {
+            kind,
+            group: 0,
+            body,
+        }
+    }
+}
+
+/// Bytes of a time lock slot's body: chain hash (32), round (8) and a tlock
+/// ciphertext (128). Kept here, not in `timelock`, because the WebAssembly
+/// build reads slot blocks but leaves out time capsules.
+pub(crate) const TIME_LOCK_LEN: usize = 32 + 8 + 96 + 16 + 16;
 
 /// The body length each known slot type must have.
 fn body_len(kind: u8) -> Option<usize> {
     match kind {
         TYPE_PERSON => Some(crate::identity::STANZA_LEN),
         TYPE_PASSWORD => Some(crate::crypto::PASSWORD_SLOT_LEN),
+        TYPE_TIME_LOCK => Some(TIME_LOCK_LEN),
         _ => None,
     }
 }
@@ -66,7 +85,7 @@ pub(crate) fn build(slots: &[Slot]) -> Result<Vec<u8>, AtvError> {
             return Err(AtvError::invalid("a slot has the wrong size for its type"));
         }
         block.push(slot.kind);
-        block.push(0);
+        block.push(slot.group);
         block.extend_from_slice(&(slot.body.len() as u16).to_le_bytes());
         block.extend_from_slice(&slot.body);
     }
@@ -77,7 +96,8 @@ pub(crate) fn build(slots: &[Slot]) -> Result<Vec<u8>, AtvError> {
 /// parsing"): wrong magic, a count other than the header's, a group or
 /// reserved byte that is not zero, a body length wrong for its type, a mix
 /// of types the writer never makes, or bytes left over all mean this is not
-/// an ATV video. A reserved type means a newer ATV made it.
+/// an ATV video. A reserved type, or a time lock in a video whose unlock
+/// rule isn't a time capsule's, means a newer ATV made it.
 pub(crate) fn parse(header: &Header, block: &[u8]) -> Result<Vec<Slot>, AtvError> {
     if header.slots == 0 {
         return if block.is_empty() {
@@ -98,18 +118,20 @@ pub(crate) fn parse(header: &Header, block: &[u8]) -> Result<Vec<Slot>, AtvError
             .split_at_checked(SLOT_HEADER_LEN)
             .ok_or(AtvError::NotAtvVideo)?;
         let kind = slot_header[0];
-        if kind == TYPE_TIME_LOCK || kind == TYPE_SHARE {
+        let group = slot_header[1];
+        if kind == TYPE_SHARE || (kind == TYPE_TIME_LOCK && header.unlock_rule == RULE_ANY_SLOT) {
             return Err(AtvError::UnsupportedVersion {
                 version: header.version,
             });
         }
         let len = usize::from(u16::from_le_bytes([slot_header[2], slot_header[3]]));
-        if slot_header[1] != 0 || body_len(kind) != Some(len) {
+        if group > 1 || body_len(kind) != Some(len) {
             return Err(AtvError::NotAtvVideo);
         }
         let (body, after) = after.split_at_checked(len).ok_or(AtvError::NotAtvVideo)?;
         slots.push(Slot {
             kind,
+            group,
             body: body.to_vec(),
         });
         rest = after;
@@ -118,17 +140,46 @@ pub(crate) fn parse(header: &Header, block: &[u8]) -> Result<Vec<Slot>, AtvError
         return Err(AtvError::NotAtvVideo);
     }
     // The writer makes either one password slot, matching the header's
-    // password and key-file flags, or person slots only.
+    // password and key-file flags, or person slots only, all in group 0. A
+    // combined time capsule adds one time lock slot, last, in group 1; an
+    // "anyone after the date" one has only the time lock slot, in group 0.
     let secret = header.password_used || header.key_file_used;
-    let fits = if secret {
-        slots.len() == 1 && slots[0].kind == TYPE_PASSWORD
-    } else {
-        slots.iter().all(|slot| slot.kind == TYPE_PERSON)
+    let ways_in = match header.unlock_rule {
+        RULE_ANY_SLOT => &slots[..],
+        RULE_ALL_GROUPS => match slots.split_last() {
+            Some((last, rest)) if last.kind == TYPE_TIME_LOCK && last.group == 1 => rest,
+            _ => return Err(AtvError::NotAtvVideo),
+        },
+        RULE_TIME_ONLY => {
+            return if slots.len() == 1 && slots[0].kind == TYPE_TIME_LOCK && slots[0].group == 0 {
+                Ok(slots)
+            } else {
+                Err(AtvError::NotAtvVideo)
+            };
+        }
+        _ => return Err(AtvError::NotAtvVideo),
     };
+    let fits = ways_in.iter().all(|slot| slot.group == 0)
+        && if secret {
+            ways_in.len() == 1 && ways_in[0].kind == TYPE_PASSWORD
+        } else {
+            !ways_in.is_empty() && ways_in.iter().all(|slot| slot.kind == TYPE_PERSON)
+        };
     if !fits {
         return Err(AtvError::NotAtvVideo);
     }
     Ok(slots)
+}
+
+/// The time lock slot of a time capsule: always the last slot.
+pub(crate) fn time_lock(header: &Header, slots: &[Slot]) -> Option<Slot> {
+    if !header.time_locked() {
+        return None;
+    }
+    slots
+        .last()
+        .filter(|slot| slot.kind == TYPE_TIME_LOCK)
+        .cloned()
 }
 
 /// The person slots' bodies back to back, as the v4 code reads stanzas.
@@ -155,10 +206,7 @@ mod tests {
     }
 
     fn person(fill: u8) -> Slot {
-        Slot {
-            kind: TYPE_PERSON,
-            body: vec![fill; crate::identity::STANZA_LEN],
-        }
+        Slot::new(TYPE_PERSON, vec![fill; crate::identity::STANZA_LEN])
     }
 
     #[test]
@@ -178,10 +226,7 @@ mod tests {
 
     #[test]
     fn a_password_slot_is_56_bytes_with_its_header() {
-        let slot = Slot {
-            kind: TYPE_PASSWORD,
-            body: vec![7; 48],
-        };
+        let slot = Slot::new(TYPE_PASSWORD, vec![7; 48]);
         let block = build(std::slice::from_ref(&slot)).unwrap();
         assert_eq!(block.len(), 8 + 4 + 48);
         let mut header = Header::v5(Mode::Lossless);
@@ -236,5 +281,49 @@ mod tests {
             ));
         }
         assert!(build(&vec![person(0); 65]).is_err());
+    }
+
+    fn time(group: u8) -> Slot {
+        let mut slot = Slot::new(TYPE_TIME_LOCK, vec![3; crate::timelock::SLOT_LEN]);
+        slot.group = group;
+        slot
+    }
+
+    #[test]
+    fn time_capsule_slots_follow_the_unlock_rule() {
+        // Rule 1: the people or password in group 0, the time lock last in group 1.
+        let mut combined = people_header(3);
+        combined.unlock_rule = RULE_ALL_GROUPS;
+        combined.recipients = 2;
+        let good = build(&[person(1), person(2), time(1)]).unwrap();
+        let parsed = parse(&combined, &good).unwrap();
+        assert_eq!(time_lock(&combined, &parsed), Some(time(1)));
+        for bad in [
+            build(&[person(1), time(1), person(2)]).unwrap(),
+            build(&[person(1), person(2), time(0)]).unwrap(),
+            build(&[person(1), person(2), person(3)]).unwrap(),
+        ] {
+            assert!(matches!(parse(&combined, &bad), Err(AtvError::NotAtvVideo)));
+        }
+
+        // Rule 2: one time lock in group 0 and nothing else.
+        let mut anyone = Header::v5(Mode::Lossless);
+        anyone.encrypted = true;
+        anyone.slots = 1;
+        anyone.unlock_rule = RULE_TIME_ONLY;
+        let good = build(&[time(0)]).unwrap();
+        assert_eq!(parse(&anyone, &good).unwrap(), vec![time(0)]);
+        let bad = build(&[time(1)]).unwrap();
+        assert!(matches!(parse(&anyone, &bad), Err(AtvError::NotAtvVideo)));
+
+        // Rule 0 doesn't know time locks: that is a newer video.
+        let mut plain = people_header(1);
+        plain.recipients = 1;
+        let block = build(&[time(0)]).unwrap();
+        assert!(matches!(
+            parse(&plain, &block),
+            Err(AtvError::UnsupportedVersion { .. })
+        ));
+        assert_eq!(time_lock(&plain, &[]), None);
     }
 }

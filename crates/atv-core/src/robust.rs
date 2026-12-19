@@ -95,7 +95,7 @@ pub(crate) struct FrameTag {
     pub index: u32,
     /// The frame belongs to the final group.
     pub last_group: bool,
-    /// Live videos only: where the frame's group belongs (spec 5.4d).
+    /// Live videos only: where the frame's group belongs (spec 5.4e).
     pub live: Option<LiveTag>,
 }
 

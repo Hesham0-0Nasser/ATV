@@ -38,6 +38,7 @@ fn decode_as(
         output_dir: out.to_path_buf(),
         protection: None,
         identity: identity.cloned(),
+        beacon: None,
         only: Vec::new(),
         tools: tools.clone(),
     };
@@ -168,6 +169,7 @@ fn people_and_a_password_cannot_be_mixed_and_an_unlocked_signature_needs_format_
             video: video.clone(),
             protection: None,
             identity: None,
+            beacon: None,
             tools: tools.clone(),
         },
         &mut |_| {},

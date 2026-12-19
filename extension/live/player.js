@@ -1,4 +1,4 @@
-// ATV live: the player inside the extension's frame (spec 5.4d, build plan
+// ATV live: the player inside the extension's frame (spec 5.4e, build plan
 // step 4). It decides when to read, asks for the password, feeds the
 // decoder Worker, and plays the opened segments with Media Source, a few
 // seconds behind YouTube, which keeps reading ahead.

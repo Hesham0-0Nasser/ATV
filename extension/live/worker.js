@@ -1,5 +1,5 @@
 // ATV live: the decoder, in a Worker inside the extension's frame (spec
-// 5.4d). It places frames in their groups by their tags, repairs each group
+// 5.4e). It places frames in their groups by their tags, repairs each group
 // (LDPC, then the group's CRC), puts runs back together (one lost group per
 // run is rebuilt from its parity group), opens the lead-in with the password,
 // then checks every segment against the signed Merkle root and opens it.

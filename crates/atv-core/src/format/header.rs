@@ -40,11 +40,19 @@ pub(crate) const LATEST_VERSION: u8 = VERSION_5;
 
 /// Byte offsets of the key commitment inside the record (version 5).
 const COMMITMENT: std::ops::Range<usize> = 59..91;
+/// Version 5 unlock rule (header byte 10): any one slot opens the video.
+pub(crate) const RULE_ANY_SLOT: u8 = 0;
+/// Time capsule, combined: one slot from every group (group 0: people or
+/// the password slot; group 1: the time lock slot, last).
+pub(crate) const RULE_ALL_GROUPS: u8 = 1;
+/// Time capsule, anyone after the date: the one slot is a time lock.
+pub(crate) const RULE_TIME_ONLY: u8 = 2;
+
 /// The most slots a version 5 video can carry (and people a video can be locked for).
 pub(crate) const MAX_SLOTS: u8 = 64;
 
 const MAGIC: [u8; 4] = *b"ATV1";
-/// Header byte 5 for a live video (spec 5.4d). 2 is kept for the camera's
+/// Header byte 5 for a live video (spec 5.4e). 2 is kept for the camera's
 /// Screen mode.
 const LIVE_MODE: u8 = 3;
 
@@ -92,9 +100,12 @@ pub(crate) struct Header {
     pub slots: u8,
     /// Version 5: commitment to the file key (spec 6.6). Zero when not encrypted.
     pub commitment: [u8; 32],
-    /// A live video (spec 5.4d): Robust frames carrying AV1 segments, mode
+    /// A live video (spec 5.4e): Robust frames carrying AV1 segments, mode
     /// byte 3. Always version 5, locked and signed.
     pub live: bool,
+    /// Version 5: how the slots open the video, [`RULE_ANY_SLOT`] unless it
+    /// is a time capsule.
+    pub unlock_rule: u8,
 }
 
 impl Header {
@@ -120,6 +131,7 @@ impl Header {
             slots: 0,
             commitment: [0; 32],
             live: false,
+            unlock_rule: RULE_ANY_SLOT,
         }
     }
 
@@ -134,6 +146,11 @@ impl Header {
     /// Whether this is a version 5 video, with a slot block and a file list.
     pub(crate) fn indexed(&self) -> bool {
         self.version >= VERSION_5
+    }
+
+    /// Whether this is a time capsule (spec 5.4d): its last slot is a time lock.
+    pub(crate) fn time_locked(&self) -> bool {
+        self.indexed() && self.unlock_rule != RULE_ANY_SLOT
     }
 
     /// The record as it is stored, CRC included.
@@ -178,7 +195,11 @@ impl Header {
         raw[7] = flags;
         raw[8] = parity;
         raw[9] = count;
-        // 10 is the unlock rule (version 5: 0, any one slot opens the video); 11 reserved
+        // 10 is the unlock rule (version 5: 0 any one slot, 1 and 2 time
+        // capsules); 11 reserved
+        if self.indexed() {
+            raw[10] = self.unlock_rule;
+        }
         raw[12..16].copy_from_slice(&self.argon_memory_kib.to_le_bytes());
         raw[16..20].copy_from_slice(&self.argon_iterations.to_le_bytes());
         raw[20..24].copy_from_slice(&self.argon_parallelism.to_le_bytes());
@@ -214,7 +235,7 @@ impl Header {
                 cell: Cell::C8,
                 parity,
             },
-            // Mode 3: live (spec 5.4d), Robust frames, version 5 only.
+            // Mode 3: live (spec 5.4e), Robust frames, version 5 only.
             (LIVE_MODE, 4) if valid_parity(parity) && version == VERSION_5 => Mode::Robust {
                 cell: Cell::C4,
                 parity,
@@ -266,6 +287,7 @@ impl Header {
             slots: 0,
             commitment: [0; 32],
             live: raw[5] == LIVE_MODE,
+            unlock_rule: RULE_ANY_SLOT,
         };
         if version == VERSION_5 {
             check_v5(raw, &mut header)?;
@@ -300,8 +322,8 @@ fn check_v5(raw: &[u8; HEADER_LEN], header: &mut Header) -> Result<(), AtvError>
     if flags & !FLAGS_V5 != 0 || flags & FLAG_INDEXED == 0 {
         return refuse();
     }
-    // Other unlock rules (all of several groups) belong to a newer ATV.
-    if unlock_rule != 0 {
+    // Rules 1 and 2 are time capsules (spec 5.4d); others belong to a newer ATV.
+    if unlock_rule > RULE_TIME_ONLY {
         return Err(AtvError::UnsupportedVersion {
             version: header.version,
         });
@@ -313,16 +335,20 @@ fn check_v5(raw: &[u8; HEADER_LEN], header: &mut Header) -> Result<(), AtvError>
     // anyone can open and check (the signature is then readable by all).
     // Encrypted: at least one slot, and exactly one when it is the
     // password slot. Plain: no slots and no secrets.
-    let slots_fit = if header.encrypted {
-        count >= 1 && (!secret || count == 1)
-    } else {
-        count == 0 && !secret
+    let slots_fit = match (header.encrypted, unlock_rule) {
+        (false, RULE_ANY_SLOT) => count == 0 && !secret,
+        (false, _) => false,
+        (true, RULE_ANY_SLOT) => count >= 1 && (!secret || count == 1),
+        // Group 0 (people, or the one password slot) and the time lock.
+        (true, RULE_ALL_GROUPS) => count >= 2 && (!secret || count == 2),
+        (true, _) => count == 1 && !secret,
     };
     if !slots_fit {
         return refuse();
     }
-    // A live video is always locked and signed (owner's decision, 16 Dec 2026).
-    if header.live && !(header.encrypted && header.signed) {
+    // A live video is always locked and signed (owner's decision, 16 Dec 2026),
+    // and is never a time capsule: the live player has no time lock to open.
+    if header.live && !(header.encrypted && header.signed && unlock_rule == RULE_ANY_SLOT) {
         return refuse();
     }
     let argon = raw[12..24].iter().any(|&byte| byte != 0);
@@ -339,7 +365,13 @@ fn check_v5(raw: &[u8; HEADER_LEN], header: &mut Header) -> Result<(), AtvError>
         return refuse();
     }
     header.slots = count;
-    header.recipients = if secret { 0 } else { count };
+    header.recipients = match unlock_rule {
+        _ if secret => 0,
+        RULE_ANY_SLOT => count,
+        RULE_ALL_GROUPS => count - 1,
+        _ => 0,
+    };
+    header.unlock_rule = unlock_rule;
     header.commitment = commitment;
     Ok(())
 }
@@ -454,6 +486,7 @@ mod tests {
             slots: 0,
             commitment: [0; 32],
             live: false,
+            unlock_rule: 0,
         }
     }
 
@@ -712,6 +745,68 @@ mod tests {
     }
 
     #[test]
+    fn time_capsule_unlock_rules_round_trip_and_must_fit_the_slots() {
+        // Two people and a time lock, both needed.
+        let mut combined = v5_sample();
+        combined.slots = 3;
+        combined.unlock_rule = RULE_ALL_GROUPS;
+        let raw = combined.to_bytes();
+        assert_eq!(raw[10], RULE_ALL_GROUPS);
+        let back = Header::from_bytes(&raw).unwrap();
+        assert_eq!(back.recipients, 2);
+        assert!(back.time_locked());
+        // A password and a time lock.
+        let mut password = v5_sample();
+        password.slots = 2;
+        password.recipients = 0;
+        password.password_used = true;
+        password.argon_memory_kib = 65_536;
+        password.argon_iterations = 3;
+        password.argon_parallelism = 4;
+        password.unlock_rule = RULE_ALL_GROUPS;
+        let back = Header::from_bytes(&password.to_bytes()).unwrap();
+        assert_eq!((back.recipients, back.unlock_rule), (0, RULE_ALL_GROUPS));
+        // Anyone after the date: one time slot and no secret.
+        let mut anyone = v5_sample();
+        anyone.slots = 1;
+        anyone.recipients = 0;
+        anyone.unlock_rule = RULE_TIME_ONLY;
+        let back = Header::from_bytes(&anyone.to_bytes()).unwrap();
+        assert_eq!((back.recipients, back.unlock_rule), (0, RULE_TIME_ONLY));
+        // Rules that don't fit their slots are refused.
+        let mut lone = v5_sample();
+        lone.slots = 1;
+        lone.recipients = 1;
+        lone.unlock_rule = RULE_ALL_GROUPS;
+        assert!(Header::from_bytes(&lone.to_bytes()).is_err());
+        let mut secret = anyone.clone();
+        secret.password_used = true;
+        secret.argon_memory_kib = 65_536;
+        secret.argon_iterations = 3;
+        secret.argon_parallelism = 4;
+        assert!(Header::from_bytes(&secret.to_bytes()).is_err());
+        let mut plain = anyone;
+        plain.encrypted = false;
+        assert!(Header::from_bytes(&plain.to_bytes()).is_err());
+    }
+
+    #[test]
+    fn a_live_video_is_never_a_time_capsule() {
+        let mut live = v5_sample();
+        live.mode = Mode::Robust {
+            cell: Cell::C4,
+            parity: 32,
+        };
+        live.live = true;
+        let back = Header::from_bytes(&live.to_bytes()).unwrap();
+        assert!(back.live && !back.time_locked());
+        let mut capsule = live;
+        capsule.slots = 3;
+        capsule.unlock_rule = RULE_ALL_GROUPS;
+        assert!(Header::from_bytes(&capsule.to_bytes()).is_err());
+    }
+
+    #[test]
     fn version_5_layout_is_the_documented_one() {
         let header = v5_sample();
         let raw = header.to_bytes();
@@ -784,7 +879,7 @@ mod tests {
         }
         // Reserved values that a newer ATV may use say "newer version".
         for edit in [
-            (|raw: &mut [u8; HEADER_LEN]| raw[10] = 1) as fn(&mut [u8; HEADER_LEN]),
+            (|raw: &mut [u8; HEADER_LEN]| raw[10] = 3) as fn(&mut [u8; HEADER_LEN]),
             |raw| raw[5] = 2,
         ] {
             let mut raw = v5_sample().to_bytes();

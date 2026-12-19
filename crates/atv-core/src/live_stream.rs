@@ -1,4 +1,4 @@
-//! Writing and reading a live video's frames (spec 5.4d), given any frame
+//! Writing and reading a live video's frames (spec 5.4e), given any frame
 //! sink or source, so the tests run without ffmpeg.
 //!
 //! Group order after the two header frames: the lead-in's data groups
@@ -87,16 +87,14 @@ pub(crate) fn lock_live(
     header.signed = true;
     let raw = header.to_bytes();
     let slots = match protection {
-        Some(protection) => vec![Slot {
-            kind: slots::TYPE_PASSWORD,
-            body: crypto::seal_password_slot(protection, &file_key, &header, &raw)?,
-        }],
+        // Group 0: a live video is never a time capsule (spec 5.4e).
+        Some(protection) => vec![Slot::new(
+            slots::TYPE_PASSWORD,
+            crypto::seal_password_slot(protection, &file_key, &header, &raw)?,
+        )],
         None => identity::seal_for(recipients, &file_key, &raw)?
             .chunks(STANZA_LEN)
-            .map(|stanza| Slot {
-                kind: slots::TYPE_PERSON,
-                body: stanza.to_vec(),
-            })
+            .map(|stanza| Slot::new(slots::TYPE_PERSON, stanza.to_vec()))
             .collect(),
     };
     Ok(LiveLock {

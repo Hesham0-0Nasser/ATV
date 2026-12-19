@@ -122,7 +122,7 @@ Everything except the LDPC repair is far faster than needed. The LDPC repair is 
 
 ## Step 3: the live encoder (16 Dec 2026)
 
-The format is in spec 5.4d. Measured on the development laptop with gyan.dev's ffmpeg 8.1 full build (SVT-AV1 4.0.1):
+The format is in spec 5.4e. Measured on the development laptop with gyan.dev's ffmpeg 8.1 full build (SVT-AV1 4.0.1):
 
 - **SVT-AV1 rate control.** Plain `-b:v 2000k` overshot the 2-second budget by 55% on the first fragment (954 KB). `-maxrate` is refused without `-crf` ("Max Bitrate only supported with CRF mode"). Capped CRF (`-crf 35 -maxrate 2100k`) gave fragments of 550-650 KB on a deliberately hard test picture (testsrc2), at most about 20% over the cap. So the encoder starts at 80% of a segment's room and encodes again with a lower cap if a fragment is still too big.
 - **Key frames.** `-g 60` with `keyint=60:scd=0` put a key frame at exactly every 2 seconds; `+frag_keyframe` made one fragment per key frame.

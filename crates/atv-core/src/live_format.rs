@@ -1,4 +1,4 @@
-//! The live video format (spec 5.4d): the pieces that need neither ffmpeg
+//! The live video format (spec 5.4e): the pieces that need neither ffmpeg
 //! nor the file system, so the native build and the WebAssembly build share
 //! them.
 //!

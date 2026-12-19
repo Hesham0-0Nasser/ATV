@@ -34,6 +34,9 @@ const S = {
     lockKind: "secret", // "secret": password and/or key file; "people": locked for identities
     recipients: [], // { name, fingerprint, path }
     includeMe: true, sign: false, peopleError: "",
+    // Time capsule (spec 5.4d): "lock" also needs the protection above; "anyone"
+    // opens for whoever has the video after the date (asked to confirm first).
+    capsule: false, capsuleWho: "lock", capsuleConfirmed: false,
     pickContacts: [], pickGroups: [], // contacts and groups chosen in the people lock (ids)
     pw: null, // { score, enough, warning } for the password being typed
     packed: null, // { key, bytes } once the items' compressed size is measured
@@ -563,12 +566,22 @@ function renderEncode() {
   show($("smallest-row"), e.compress);
   setSwitch("verify", e.verify);
 
+  // Time capsule
+  const anyone = e.capsule && e.capsuleWho === "anyone";
+  setSwitch("capsule", e.capsule);
+  show($("capsule-body"), e.capsule);
+  setSeg("capsule-who", e.capsuleWho);
+  const capsule = capsuleCheck();
+  show($("capsule-warn"), e.capsule && Boolean(capsule.warning));
+  $("capsule-warn-text").textContent = capsule.warning ?? "";
+
   // Protection
-  show($("protection"), e.encrypt);
-  const people = e.encrypt && e.lockKind === "people";
+  show($("protection"), e.encrypt || anyone);
+  show($("lock-kind-row"), !anyone);
+  const people = e.encrypt && !anyone && e.lockKind === "people";
   const me = S.settings.identity;
   setSeg("lock-kind", e.lockKind);
-  show($("lock-secret"), !people);
+  show($("lock-secret"), !people && !anyone);
   show($("lock-people"), people);
   show($("include-me-row"), people && Boolean(me));
   setSwitch("include-me", e.includeMe);
@@ -583,7 +596,9 @@ function renderEncode() {
       <span class="key-chip" style="max-width:none; flex:1" title="${esc(person.fingerprint)}">${icon("key", 13, 1.3)}<span>${esc(person.name)}</span><span class="caption-text" style="margin-left:auto">${esc(person.fingerprint)}</span><button class="icon-btn" style="width:18px; height:18px; border-radius:9px" data-action="remove-person" data-index="${index}" title="Remove" aria-label="Remove ${esc(person.name)}">${icon("close", 9, 2.2)}</button></span>
     </div>`).join("");
   renderPicker(people);
-  $("protection-note").textContent = !e.encrypt
+  $("protection-note").textContent = anyone
+    ? "Time capsule for anyone: the date is the only lock, so no password or people are used."
+    : !e.encrypt
     ? "Encryption is off: anyone with the video can restore the files."
     : people
       ? "Only the people you choose can recover the files. Without their identity file, nobody can."
@@ -598,7 +613,7 @@ function renderEncode() {
     bar.style.background = index >= bars ? "var(--ctl)" : pw.enough ? "var(--good)" : bars >= 2 ? "var(--warn)" : "var(--bad)";
   });
   $("strength-word").textContent = pw ? (pw.enough ? "Strong" : ["Weak", "Weak", "Fair", "Almost"][pw.score] ?? "Weak") : "";
-  const secretMode = e.encrypt && !people;
+  const secretMode = e.encrypt && !anyone && !people;
   const weak = secretMode && Boolean(pw) && !pw.enough && !e.keyFile;
   show($("pw-weak"), weak);
   $("pw-weak-text").textContent = weak ? `${pw.warning ? `${pw.warning} ` : ""}Too easy to guess: use a longer phrase, or add a key file.` : "";
@@ -633,6 +648,8 @@ function renderEncode() {
   $("sum-frames").textContent = measuring || !summary ? "—" : summary.frames;
   let reason = "";
   if (measuring) reason = "Measuring the items…";
+  else if (e.capsule && capsule.reason) reason = capsule.reason;
+  else if (e.capsule && !anyone && !e.encrypt) reason = "Turn on Protection, or let anyone open it after the date";
   else if (people && e.recipients.length === 0 && pickedPeople().length === 0 && !(me && e.includeMe)) reason = "Choose a person to lock the video for";
   else if (secretMode && !usesPassword && !e.keyFile) reason = "Add a password or a key file";
   else if (secretMode && usesPassword && !e.keyFile && !e.pw) reason = "Checking the password…";
@@ -641,6 +658,38 @@ function renderEncode() {
   else if (secretMode && mismatch) reason = "The two passwords don’t match";
   $("start-reason").textContent = reason || (measuringPacked() && e.compress ? "Working out the compressed size…" : "");
   $("create-video").disabled = Boolean(reason) || Boolean(S.job);
+}
+
+/** The time capsule's date from the picker, in Unix seconds (local time), or null. */
+function capsuleTime() {
+  const value = $("capsule-when").value;
+  if (!value) return null;
+  const time = new Date(value).getTime();
+  return Number.isFinite(time) ? Math.floor(time / 1000) : null;
+}
+
+/** What stops a time capsule (`reason`) or what to know first (`warning`). */
+function capsuleCheck() {
+  const e = S.enc;
+  if (!e.capsule) return {};
+  const time = capsuleTime();
+  const now = Date.now() / 1000;
+  const year = 365.25 * 86400;
+  if (time === null) return { reason: "Choose when the time capsule opens" };
+  if (time <= now) return { reason: "Choose a time in the future for the time capsule" };
+  if (time > now + 50 * year) return { reason: "A time capsule can open at most 50 years from now" };
+  const warnings = [];
+  if (e.capsuleWho === "anyone") warnings.push("After the date, anyone who has this video can open it, with no password. This lock is not protected against future quantum computers.");
+  if (time > now + 5 * year) warnings.push("This is more than 5 years away. Opening it needs the drand beacon, run by the League of Entropy, to still be online then.");
+  return { warning: warnings.join(" ") };
+}
+
+/** `2027-06-01T09:00` a week from now, for the date picker. */
+function defaultCapsuleValue() {
+  const date = new Date(Date.now() + 7 * 86400 * 1000);
+  date.setHours(9, 0, 0, 0);
+  const pad = (number) => String(number).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
 function sizeText(bytes) {
@@ -674,11 +723,20 @@ function renderDecode() {
     ? `Locked for ${v.recipients === 1 ? "1 person" : `${v.recipients} people`}`
     : v.encrypted ? "Encrypted" : "Not encrypted";
   show($("dec-signed-line"), v.signed);
+  const capsule = v.time_capsule;
+  const waiting = Boolean(capsule) && !capsule.open_now && capsule.opens_at !== null;
+  show($("dec-capsule-line"), Boolean(capsule));
+  $("dec-capsule").textContent = !capsule ? ""
+    : `${capsule.open_now ? "Opened on" : "Opens on"} ${capsule.opens}${capsule.anyone ? ", for anyone" : ""}`;
+  show($("dec-beacon-row"), Boolean(capsule) && capsule.open_now);
+  $("dec-beacon-hint").textContent = capsule
+    ? `ATV fetches the drand beacon that opens it. Without internet, open ${capsule.beacon_address} on another device and paste its “signature” below.`
+    : "";
   show($("dec-lock-icon"), v.encrypted);
   show($("dec-names-hidden"), v.encrypted);
   show($("dec-names-plain"), !v.encrypted);
   $("dec-size").textContent = `${v.size} video file`;
-  show($("unlock-card"), v.encrypted);
+  show($("unlock-card"), v.encrypted && !waiting && (v.needs_password || v.needs_key_file || v.needs_identity || Boolean(capsule)));
   show($("dec-pw-field"), v.needs_password);
   show($("dec-key-row"), v.needs_key_file);
   const identity = d.identity ?? S.settings.identity;
@@ -696,7 +754,8 @@ function renderDecode() {
   $("dec-bar-length").textContent = v.length;
   $("dec-bar-frames").textContent = v.frames;
   let reason = "";
-  if (v.needs_password && !$("dec-password").value) reason = v.needs_key_file ? "Enter the password and choose the key file" : "Enter the password";
+  if (waiting) reason = `This time capsule opens on ${capsule.opens}`;
+  else if (v.needs_password && !$("dec-password").value) reason = v.needs_key_file ? "Enter the password and choose the key file" : "Enter the password";
   else if (v.needs_key_file && !d.keyFile) reason = "Choose the key file";
   else if (v.needs_identity && !identity) reason = "Choose your identity file";
   $("dec-reason").textContent = reason;
@@ -981,9 +1040,9 @@ function jobFinished(finished) {
       break;
     case "failed": {
       const error = finished.error;
-      if (!encoding && ["wrong_key", "key_required", "identity_required", "not_recipient"].includes(error.code)) {
+      if (!encoding && ["wrong_key", "key_required", "identity_required", "not_recipient", "bad_beacon", "beacon"].includes(error.code)) {
         // Stays on the unlock step so the person can try again (brief 2e).
-        S.dec.unlockError = error.code === "wrong_key" ? error.text : error.text;
+        S.dec.unlockError = error.code === "beacon" || error.code === "bad_beacon" ? `${error.title}. ${error.text}` : error.text;
       } else if (encoding) {
         S.enc.result = { error };
       } else {
@@ -1115,24 +1174,31 @@ async function startEncode() {
   const e = S.enc;
   if ($("create-video").disabled) return;
   const password = $("password").value;
-  const people = e.encrypt && e.lockKind === "people";
+  const anyone = e.capsule && e.capsuleWho === "anyone";
+  // Anyone-after-the-date is the one lock that leaves the files open later: ask first.
+  if (anyone && !e.capsuleConfirmed) { S.dialog = "capsule"; openDialog(); return; }
+  e.capsuleConfirmed = false;
+  const encrypt = e.encrypt && !anyone;
+  const people = encrypt && e.lockKind === "people";
   const request = {
     inputs: e.items.map((item) => item.path),
     output: e.output.path,
     resolution: e.resolution, mode: e.mode, cell: Number(e.cell), parity: Number(e.parity),
-    compress: e.compress, smallest: e.smallest, verify: e.verify, encrypt: e.encrypt,
+    compress: e.compress, smallest: e.smallest, verify: e.verify, encrypt,
     frame_rate: e.mode === "robust" ? e.fps : null,
     av1: e.mode === "robust" && useAv1(),
-    password: e.encrypt && !people && password ? password : null,
-    key_file: e.encrypt && !people && e.keyFile ? e.keyFile.path : null,
+    password: encrypt && !people && password ? password : null,
+    key_file: encrypt && !people && e.keyFile ? e.keyFile.path : null,
     recipients: people ? e.recipients.map((person) => person.path) : [],
     contacts: people ? e.pickContacts : [],
     groups: people ? e.pickGroups : [],
     include_me: people && e.includeMe && Boolean(S.settings.identity),
-    sign: e.encrypt && e.sign && Boolean(S.settings.identity),
+    sign: (encrypt || anyone) && e.sign && Boolean(S.settings.identity),
+    open_at: e.capsule ? capsuleTime() : null,
+    anyone_after_date: anyone,
     input_bytes: e.items.reduce((sum, item) => sum + (item.bytes || 0), 0),
   };
-  const meta = [plural(e.items.length, "item"), sizeText(request.input_bytes), e.encrypt ? "Encrypted" : "Not encrypted"].join(" · ");
+  const meta = [plural(e.items.length, "item"), sizeText(request.input_bytes), e.capsule ? "Time capsule" : encrypt ? "Encrypted" : "Not encrypted"].join(" · ");
   const tag = `${e.resolution === "4k" ? "4K" : "1080p"} · ${e.mode === "robust" ? `Robust ${e.cell} × ${e.cell}` : "Lossless"}`;
   S.enc.lastPreview = null;
   beginJob({ encoding: true, name: e.output.name, meta, tag });
@@ -1158,6 +1224,7 @@ async function openVideo(path, online = null) {
   S.page = "decode";
   S.dec = { ...S.dec, video: null, probing: true, keyFile: null, identity: null, unlockError: "", result: null, online };
   $("dec-password").value = "";
+  $("dec-beacon").value = "";
   render();
   try {
     const video = await invoke("probe_video", { path });
@@ -1183,6 +1250,7 @@ async function startDecode() {
     password: v.needs_password ? $("dec-password").value : null,
     key_file: v.needs_key_file && d.keyFile ? d.keyFile.path : null,
     identity: v.needs_identity ? (d.identity ?? S.settings.identity)?.path ?? null : null,
+    beacon: v.time_capsule && $("dec-beacon").value.trim() ? $("dec-beacon").value.trim() : null,
     resolution: v.resolution,
     mode: v.tag.split(" · ")[1] ?? v.mode,
     robust: v.robust, encrypted: v.encrypted, compressed: v.compressed,
@@ -1457,6 +1525,7 @@ const ACTIONS = {
     closeDialog();
     if (kind === "cancel") await invoke("cancel_job");
     if (kind === "clear") { S.history = await invoke("history_clear"); render(); }
+    if (kind === "capsule") { S.enc.capsuleConfirmed = true; await startEncode(); }
   },
   "choose-output-folder": async () => {
     const view = await invoke("choose_output_folder");
@@ -1476,6 +1545,7 @@ const DIALOGS = {
   cancel: () => S.job?.encoding
     ? ["Stop creating the video?", "Progress so far will be lost and the partly written video deleted. Your original files are not changed.", "Keep Going", "Stop"]
     : ["Stop restoring files?", "Files restored so far will be removed. The video is not changed.", "Keep Going", "Stop"],
+  capsule: () => ["Let anyone open it after the date?", `After ${new Date((capsuleTime() ?? 0) * 1000).toLocaleString()}, anyone who has this video can open it, with no password. Until then nobody can, not even you. Unlike ATV’s other locks, the time lock is not protected against future quantum computers.`, "Go Back", "Create Video"],
   clear: () => ["Clear history?", "This removes the list only. Videos and restored files stay where they are.", "Cancel", "Clear History"],
 };
 
@@ -2159,6 +2229,8 @@ function wire() {
   $("password").addEventListener("keydown", (event) => { if (event.key === "Enter") $("confirm").focus(); });
   $("confirm").addEventListener("keydown", (event) => { if (event.key === "Enter") startEncode(); });
   $("dec-password").addEventListener("input", () => { S.dec.unlockError = ""; render(); });
+  $("dec-beacon").addEventListener("input", () => { S.dec.unlockError = ""; render(); });
+  $("capsule-when").addEventListener("input", () => render());
   $("dec-password").addEventListener("keydown", (event) => { if (event.key === "Enter") startDecode(); });
   $("invite-paste").addEventListener("input", () => { if (S.people.error) { S.people.error = ""; render(); } });
   $("invite-paste").addEventListener("keydown", (event) => { if (event.key === "Enter") ACTIONS["invite-check"](); });
@@ -2218,6 +2290,7 @@ async function pickSegment(name, value) {
     case "cell": S.enc.cell = number(value); S.enc.dest = "custom"; S.enc.fps = null; break;
     case "parity": S.enc.parity = number(value); S.enc.dest = "custom"; S.enc.fps = null; break;
     case "lock-kind": S.enc.lockKind = value; render(); return;
+    case "capsule-who": S.enc.capsuleWho = value; render(); return;
     case "people-tab": return openPeopleTab(value);
     case "appearance": return saveSettings({ appearance: value });
     case "material": return saveSettings({ material: value });
@@ -2235,6 +2308,10 @@ async function flipSwitch(name) {
     case "compress": S.enc.compress = !S.enc.compress; break;
     case "include-me": S.enc.includeMe = !S.enc.includeMe; break;
     case "sign": S.enc.sign = !S.enc.sign; break;
+    case "capsule":
+      S.enc.capsule = !S.enc.capsule;
+      if (S.enc.capsule && !$("capsule-when").value) $("capsule-when").value = defaultCapsuleValue();
+      render(); return;
     case "av1": S.enc.av1Choice = !useAv1(); break;
     case "smallest": S.enc.smallest = !S.enc.smallest; break;
     case "verify": S.enc.verify = !S.enc.verify; break;

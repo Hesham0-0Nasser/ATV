@@ -20,7 +20,7 @@ use crate::types::{Cell, Resolution};
 /// Frames in one repair group.
 pub const FRAMES_PER_GROUP: usize = GROUP_FRAMES;
 
-/// The quality tiers of a live video (spec 5.4d; owner's decision 16 Dec
+/// The quality tiers of a live video (spec 5.4e; owner's decision 16 Dec
 /// 2026: Standard by default). Every tier is 1080p with strong repair.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Tier {
@@ -119,7 +119,7 @@ pub struct LiveReport {
     pub encodes: u32,
 }
 
-/// Make a live video (spec 5.4d): the input re-encoded as AV1 and Opus in
+/// Make a live video (spec 5.4e): the input re-encoded as AV1 and Opus in
 /// 2-second segments, each sealed and covered by the signed Merkle root,
 /// drawn as Robust frames. Needs an ffmpeg with SVT-AV1 and Opus.
 #[cfg(feature = "native")]
@@ -202,7 +202,7 @@ impl GroupReader {
     }
 }
 
-/// A live frame's tag (spec 5.4d).
+/// A live frame's tag (spec 5.4e).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LiveFrameTag {
     /// The frame's position among the data frames.
@@ -273,7 +273,7 @@ fn pack(soft: &[u8], capacity: usize) -> Vec<u8> {
 }
 
 /// Rebuild a run's lost group: XOR of the parity payload and the other
-/// data payloads (spec 5.4d). All slices are payload-sized.
+/// data payloads (spec 5.4e). All slices are payload-sized.
 pub fn rebuild_group(parity: &[u8], others: &[&[u8]]) -> Vec<u8> {
     let mut out = parity.to_vec();
     for other in others {

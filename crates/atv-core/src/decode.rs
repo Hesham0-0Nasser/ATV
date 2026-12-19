@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use crate::crypto::{self, Key, OpenReader, Protection, Sealing};
 use crate::error::AtvError;
 use crate::ffmpeg::{self, Decoder, FfmpegTools, StreamInfo};
-use crate::format::header::{HEADER_LEN, Header};
+use crate::format::header::{HEADER_LEN, Header, RULE_ALL_GROUPS, RULE_TIME_ONLY};
 use crate::format::index::{self, Index, Trailer};
 use crate::format::seekable::{self, Piece, PieceReader};
 use crate::format::slots;
@@ -22,9 +22,10 @@ use crate::frames::{self, FrameReader, FrameSource, HEADER_FRAMES};
 use crate::identity::{self, Identity, SIGNATURE_LEN, STANZA_LEN, Signed, Signer};
 use crate::progress::Ctx;
 use crate::stream::{HASH_LEN, HashingReader, TrailerReader};
+use crate::timelock;
 use crate::types::{
     CancelToken, DecodeOptions, DecodeReport, Event, Mode, Resolution, RestoredFile, Stage,
-    VideoInfo,
+    TimeLockInfo, VideoInfo,
 };
 
 /// The zstd stream inside a video. zstd itself failing means the data is not
@@ -75,7 +76,7 @@ fn run(opts: &DecodeOptions, ctx: &Ctx) -> Result<DecodeReport, AtvError> {
             .map(|frames| frames.saturating_sub(HEADER_FRAMES)),
     );
     let mut decoder = Decoder::spawn(&opts.tools, &opts.video, None, sizing.scale_to)?;
-    // A live video restores to its inner video (spec 5.4d).
+    // A live video restores to its inner video (spec 5.4e).
     let (header, raw) = frames::read_header(
         &mut decoder,
         sizing.resolution,
@@ -93,8 +94,45 @@ fn run(opts: &DecodeOptions, ctx: &Ctx) -> Result<DecodeReport, AtvError> {
         &opts.output_dir,
         opts.protection.as_ref(),
         opts.identity.as_ref(),
+        opts.beacon.as_deref(),
         ctx,
     )
+}
+
+/// What a time capsule's lock says, from its parsed slots. `None` for a
+/// video that is not a time capsule.
+pub(crate) fn time_lock_info(
+    header: &Header,
+    slot_block: &[u8],
+) -> Result<Option<TimeLockInfo>, AtvError> {
+    if !header.time_locked() {
+        return Ok(None);
+    }
+    let parsed = slots::parse(header, slot_block)?;
+    let slot = slots::time_lock(header, &parsed).ok_or(AtvError::NotAtvVideo)?;
+    let time = timelock::TimeSlot::parse(&slot.body)?;
+    Ok(Some(TimeLockInfo {
+        opens_at: time.opens_at(),
+        round: time.round,
+        anyone_after: header.unlock_rule == RULE_TIME_ONLY,
+    }))
+}
+
+/// Read a time capsule's lock from the start of the video. A nicety for
+/// [`probe`]: a failure gives `None`, and decoding says what is wrong.
+fn probe_time_lock(
+    tools: &FfmpegTools,
+    video: &Path,
+    resolution: Resolution,
+    scale_to: Option<Resolution>,
+) -> Option<TimeLockInfo> {
+    let mut decoder = Decoder::spawn(tools, video, None, scale_to).ok()?;
+    let mut ignore = |_: Event| {};
+    let cancel = CancelToken::new();
+    let ctx = Ctx::new(&mut ignore, &cancel, Stage::ReadingFrames);
+    let (mut frames, header, _raw) = FrameReader::open(&mut decoder, resolution, &ctx).ok()?;
+    let slot_block = read_slot_block(&mut frames, &header, &ctx).ok()?;
+    time_lock_info(&header, &slot_block).ok().flatten()
 }
 
 /// At which ATV size a video's frames are read, and whether ffmpeg must
@@ -332,23 +370,50 @@ pub(crate) fn read_slot_block(
 /// key, after checking the file key against the header's commitment
 /// (`Corrupt` when it doesn't match: the video was built to show different
 /// people different content). `None` for a video that is not encrypted.
+///
+/// A time capsule's time lock is opened first (spec 5.4d), so before its
+/// date the answer is `TimeLocked`, whatever else was given.
 pub(crate) fn unlock_v5(
     header: &Header,
     raw: &[u8; HEADER_LEN],
     slot_block: &[u8],
     protection: Option<&Protection>,
     identity: Option<&Identity>,
+    beacon: Option<&[u8]>,
 ) -> Result<Option<Key>, AtvError> {
     let parsed = slots::parse(header, slot_block)?;
     if !header.encrypted {
         return Ok(None);
     }
-    let file_key = if header.recipients > 0 {
-        let identity = identity.ok_or(AtvError::IdentityRequired)?;
-        identity::open_with(identity, &slots::person_stanzas(&parsed), raw)?
-    } else {
-        let slot = parsed.first().ok_or(AtvError::NotAtvVideo)?;
-        crypto::open_password_slot(protection, &slot.body, header, raw)?
+    let time_key = match slots::time_lock(header, &parsed) {
+        Some(slot) => {
+            let source = match beacon {
+                Some(signature) => timelock::Beacon::Given(signature),
+                None => timelock::Beacon::Fetch,
+            };
+            Some(timelock::open(&slot.body, &header.salt, source)?)
+        }
+        None => None,
+    };
+    let file_key = match (header.unlock_rule, time_key) {
+        (RULE_TIME_ONLY, Some(time_key)) => time_key,
+        (RULE_TIME_ONLY, None) => return Err(AtvError::NotAtvVideo),
+        (rule, time_key) => {
+            let group_key = if header.recipients > 0 {
+                let identity = identity.ok_or(AtvError::IdentityRequired)?;
+                identity::open_with(identity, &slots::person_stanzas(&parsed), raw)?
+            } else {
+                let slot = parsed.first().ok_or(AtvError::NotAtvVideo)?;
+                crypto::open_password_slot(protection, &slot.body, header, raw)?
+            };
+            match (rule, time_key) {
+                (RULE_ALL_GROUPS, Some(time_key)) => {
+                    timelock::combine(&group_key, &time_key, &header.salt)?
+                }
+                (RULE_ALL_GROUPS, None) => return Err(AtvError::NotAtvVideo),
+                _ => group_key,
+            }
+        }
     };
     crypto::check_commitment(&file_key, header)?;
     crypto::v5_stream_key(&file_key, header).map(Some)
@@ -503,6 +568,7 @@ pub(crate) fn restore<S: FrameSource>(
     output_dir: &Path,
     protection: Option<&Protection>,
     identity: Option<&Identity>,
+    beacon: Option<&[u8]>,
     ctx: &Ctx,
 ) -> Result<DecodeReport, AtvError> {
     let indexed = std::cell::Cell::new(false);
@@ -514,7 +580,7 @@ pub(crate) fn restore<S: FrameSource>(
         |header, raw, stanzas| {
             if header.indexed() {
                 indexed.set(true);
-                unlock_v5(header, raw, stanzas, protection, identity)
+                unlock_v5(header, raw, stanzas, protection, identity, beacon)
             } else if header.recipients > 0 {
                 let identity = identity.ok_or(AtvError::IdentityRequired)?;
                 let file_key = identity::open_with(identity, stanzas, raw)?;
@@ -703,7 +769,14 @@ pub fn probe(video: &Path, tools: &FfmpegTools) -> Result<VideoInfo, AtvError> {
             Layout::for_mode(resolution, &header.mode),
         ));
     }
+    drop(decoder);
+    let time_lock = if header.time_locked() {
+        probe_time_lock(tools, video, resolution, sizing.scale_to)
+    } else {
+        None
+    };
     Ok(VideoInfo {
+        time_lock,
         preview,
         resized_from: sizing.scale_to.map(|_| (stream.width, stream.height)),
         resolution,
@@ -825,7 +898,7 @@ pub(crate) mod tests {
     ) -> Result<DecodeReport, AtvError> {
         with_ctx(|ctx| {
             let mut source = MemorySource::new(frames);
-            restore(&mut source, RES, out, protection, None, ctx)
+            restore(&mut source, RES, out, protection, None, None, ctx)
                 .map_err(|error| ctx.resolve(error))
         })
     }
@@ -1785,7 +1858,7 @@ pub(crate) mod tests {
     ) -> Result<DecodeReport, AtvError> {
         with_ctx(|ctx| {
             let mut source = MemorySource::new(frames);
-            restore(&mut source, RES, out, protection, identity, ctx)
+            restore(&mut source, RES, out, protection, identity, None, ctx)
                 .map_err(|error| ctx.resolve(error))
         })
     }
@@ -2057,12 +2130,14 @@ pub(crate) mod v5_tests {
         pub protection: Option<&'a Protection>,
         pub recipients: &'a [PublicIdentity],
         pub signer: Option<&'a Identity>,
+        pub time_lock: Option<crate::types::TimeLock>,
     }
 
     pub(crate) const OPEN: Lock<'static> = Lock {
         protection: None,
         recipients: &[],
         signer: None,
+        time_lock: None,
     };
 
     pub(crate) fn encode_v5(
@@ -2080,6 +2155,7 @@ pub(crate) mod v5_tests {
             let locked = lock_video_v5(
                 lock.protection,
                 lock.recipients,
+                lock.time_lock.as_ref(),
                 lock.signer.is_some(),
                 &mut header,
             )
@@ -2110,9 +2186,19 @@ pub(crate) mod v5_tests {
         protection: Option<&Protection>,
         identity: Option<&Identity>,
     ) -> Result<DecodeReport, AtvError> {
+        restore_v5_with(frames, out, protection, identity, None)
+    }
+
+    pub(crate) fn restore_v5_with(
+        frames: Vec<Vec<u8>>,
+        out: &Path,
+        protection: Option<&Protection>,
+        identity: Option<&Identity>,
+        beacon: Option<&[u8]>,
+    ) -> Result<DecodeReport, AtvError> {
         with_ctx(|ctx| {
             let mut source = MemorySource::new(frames);
-            restore(&mut source, RES, out, protection, identity, ctx)
+            restore(&mut source, RES, out, protection, identity, beacon, ctx)
                 .map_err(|error| ctx.resolve(error))
         })
     }
@@ -2238,6 +2324,7 @@ pub(crate) mod v5_tests {
                 protection: None,
                 recipients: &[bob_public, carol_public],
                 signer: Some(&alice),
+                time_lock: None,
             },
         );
         for (who, identity) in [("bob", &bob), ("carol", &carol)] {
@@ -2315,5 +2402,241 @@ pub(crate) mod v5_tests {
             let result = restore_v5(frames, &dir.path().join("cut"), protection, None);
             assert!(matches!(result, Err(AtvError::Truncated)), "{result:?}");
         }
+    }
+
+    // Time capsules (spec 5.4d). Round 1000 of the real quicknet beacon is
+    // in the past and its signature is known, so a video locked to it opens
+    // here without the network; a far-off round is still locked.
+
+    fn round_1000() -> Vec<u8> {
+        crate::timelock::parse_beacon(crate::timelock::tests::ROUND_1000_SIGNATURE).unwrap()
+    }
+
+    fn capsule(anyone_after: bool) -> Option<crate::types::TimeLock> {
+        Some(crate::types::TimeLock {
+            round: crate::timelock::tests::ROUND_1000,
+            anyone_after,
+        })
+    }
+
+    /// A round about thirty years from now: never fetched, always locked.
+    fn far_off(anyone_after: bool) -> Option<crate::types::TimeLock> {
+        let round = crate::timelock::round_for(crate::timelock::now() + 30 * 365 * 86_400);
+        Some(crate::types::TimeLock {
+            round,
+            anyone_after,
+        })
+    }
+
+    fn slot_block_of(frames: &[Vec<u8>]) -> (Header, [u8; HEADER_LEN], Vec<u8>) {
+        with_ctx(|ctx| {
+            let mut source = MemorySource::new(frames.to_vec());
+            let (mut reader, header, raw) = FrameReader::open(&mut source, RES, ctx).unwrap();
+            let block = read_slot_block(&mut reader, &header, ctx).unwrap();
+            (header, raw, block)
+        })
+    }
+
+    #[test]
+    fn a_time_capsule_with_a_password_needs_both() {
+        let dir = tempfile::tempdir().unwrap();
+        let inputs = sample(dir.path());
+        let protection = password();
+        let encoded = encode_v5(
+            &inputs,
+            Mode::Lossless,
+            true,
+            &Lock {
+                protection: Some(&protection),
+                time_lock: capsule(false),
+                ..OPEN
+            },
+        );
+        let (header, _, block) = slot_block_of(&encoded.frames);
+        assert_eq!(header.unlock_rule, RULE_ALL_GROUPS);
+        let info = time_lock_info(&header, &block).unwrap().unwrap();
+        assert_eq!(info.round, 1000);
+        assert!(!info.anyone_after);
+        assert_eq!(info.opens_at, Some(1_692_803_367 + 999 * 3));
+
+        let beacon = round_1000();
+        // The beacon alone opens nothing.
+        let result = restore_v5_with(
+            encoded.frames.clone(),
+            &dir.path().join("a"),
+            None,
+            None,
+            Some(&beacon),
+        );
+        assert!(
+            matches!(result, Err(AtvError::KeyRequired { .. })),
+            "{result:?}"
+        );
+        let mut wrong = beacon.clone();
+        wrong[10] ^= 1;
+        let result = restore_v5_with(
+            encoded.frames.clone(),
+            &dir.path().join("b"),
+            Some(&protection),
+            None,
+            Some(&wrong),
+        );
+        assert!(matches!(result, Err(AtvError::BadBeacon)), "{result:?}");
+        assert!(!dir.path().join("b").exists());
+
+        let out = dir.path().join("c");
+        restore_v5_with(encoded.frames, &out, Some(&protection), None, Some(&beacon)).unwrap();
+        assert_sample(&out);
+    }
+
+    #[test]
+    fn a_time_capsule_for_people_is_signed_and_opens_for_each_of_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let inputs = vec![dir.path().join("note.txt")];
+        fs::write(&inputs[0], noise(50_000, 3)).unwrap();
+        let (alice, _) = person(dir.path(), "Alice");
+        let (bob, bob_public) = person(dir.path(), "Bob");
+        let (carol, carol_public) = person(dir.path(), "Carol");
+        let (dave, _) = person(dir.path(), "Dave");
+        let encoded = encode_v5(
+            &inputs,
+            Mode::Lossless,
+            false,
+            &Lock {
+                protection: None,
+                recipients: &[bob_public, carol_public],
+                signer: Some(&alice),
+                time_lock: capsule(false),
+            },
+        );
+        let (header, _, _) = slot_block_of(&encoded.frames);
+        assert_eq!(header.recipients, 2);
+        assert_eq!(header.slots, 3);
+        let beacon = round_1000();
+        for (name, who) in [("bob", &bob), ("carol", &carol)] {
+            let out = dir.path().join(name);
+            let report =
+                restore_v5_with(encoded.frames.clone(), &out, None, Some(who), Some(&beacon))
+                    .unwrap();
+            assert!(report.signer.is_some());
+            assert_eq!(fs::read(out.join("note.txt")).unwrap(), noise(50_000, 3));
+        }
+        let result = restore_v5_with(
+            encoded.frames,
+            &dir.path().join("dave"),
+            None,
+            Some(&dave),
+            Some(&beacon),
+        );
+        assert!(result.is_err(), "{result:?}");
+    }
+
+    #[test]
+    fn a_time_capsule_for_anyone_opens_with_the_beacon_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let inputs = sample(dir.path());
+        let encoded = encode_v5(
+            &inputs,
+            Mode::Lossless,
+            true,
+            &Lock {
+                time_lock: capsule(true),
+                ..OPEN
+            },
+        );
+        let (header, _, block) = slot_block_of(&encoded.frames);
+        assert!(header.encrypted);
+        assert_eq!(header.unlock_rule, RULE_TIME_ONLY);
+        assert_eq!(header.recipients, 0);
+        assert!(!header.password_used && !header.key_file_used);
+        assert!(
+            time_lock_info(&header, &block)
+                .unwrap()
+                .unwrap()
+                .anyone_after
+        );
+        let out = dir.path().join("out");
+        restore_v5_with(encoded.frames, &out, None, None, Some(&round_1000())).unwrap();
+        assert_sample(&out);
+    }
+
+    #[test]
+    fn before_its_date_a_time_capsule_is_locked_and_nothing_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let inputs = vec![dir.path().join("note.txt")];
+        fs::write(&inputs[0], b"not yet").unwrap();
+        let protection = password();
+        for (protection, anyone) in [(None, true), (Some(&protection), false)] {
+            let encoded = encode_v5(
+                &inputs,
+                Mode::Lossless,
+                true,
+                &Lock {
+                    protection,
+                    time_lock: far_off(anyone),
+                    ..OPEN
+                },
+            );
+            let out = dir.path().join("out");
+            // No beacon given: the date is checked before anything is
+            // fetched, so this needs no network.
+            let result = restore_v5_with(encoded.frames.clone(), &out, protection, None, None);
+            assert!(
+                matches!(result, Err(AtvError::TimeLocked { opens_at }) if opens_at > crate::timelock::now()),
+                "{result:?}"
+            );
+            assert!(!out.exists());
+            // A beacon for another round doesn't open it either.
+            let result =
+                restore_v5_with(encoded.frames, &out, protection, None, Some(&round_1000()));
+            assert!(matches!(result, Err(AtvError::BadBeacon)), "{result:?}");
+            assert!(!out.exists());
+        }
+    }
+
+    #[test]
+    fn a_time_capsule_with_a_changed_round_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let inputs = vec![dir.path().join("note.txt")];
+        fs::write(&inputs[0], b"hello").unwrap();
+        let encoded = encode_v5(
+            &inputs,
+            Mode::Lossless,
+            true,
+            &Lock {
+                time_lock: capsule(true),
+                ..OPEN
+            },
+        );
+        let (header, raw, mut block) = slot_block_of(&encoded.frames);
+        // The round sits after the chain hash in the last slot's body.
+        let round_at = block.len() - crate::timelock::SLOT_LEN + 32;
+        block[round_at] ^= 1;
+        let result = unlock_v5(&header, &raw, &block, None, None, Some(&round_1000()));
+        assert!(matches!(result, Err(AtvError::BadBeacon)), "{result:?}");
+    }
+
+    #[test]
+    fn a_time_capsule_needs_a_lock_to_combine_with_and_a_real_round() {
+        let none: &[PublicIdentity] = &[];
+        let mut header = Header::v5(Mode::Lossless);
+        assert!(lock_video_v5(None, none, capsule(false).as_ref(), false, &mut header).is_err());
+        let mut header = Header::v5(Mode::Lossless);
+        assert!(
+            lock_video_v5(
+                Some(&password()),
+                none,
+                capsule(true).as_ref(),
+                false,
+                &mut header
+            )
+            .is_err()
+        );
+        let mut header = Header::v5(Mode::Lossless);
+        let zero = Some(crate::types::TimeLock {
+            round: 0,
+            anyone_after: true,
+        });
+        assert!(lock_video_v5(None, none, zero.as_ref(), false, &mut header).is_err());
     }
 }

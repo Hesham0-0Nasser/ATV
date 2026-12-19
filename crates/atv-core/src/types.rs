@@ -156,6 +156,10 @@ pub struct EncodeOptions {
     pub frame_rate: Option<u32>,
     /// Codec for Robust videos; ignored for Lossless.
     pub video_codec: VideoCodec,
+    /// Make a time capsule (spec 5.4d): nobody can open the video before
+    /// this time, not even the people or password it is locked for.
+    /// Needs format 5.
+    pub time_lock: Option<TimeLock>,
     /// Make a video that ATV versions from before format 5 can read: no
     /// file list, so it can only be restored whole. Off by default, so new
     /// videos use format 5.
@@ -175,6 +179,10 @@ pub struct DecodeOptions {
     pub protection: Option<Protection>,
     /// Your identity, for a video that was locked for people.
     pub identity: Option<Identity>,
+    /// A time capsule's drand beacon signature, given by hand (from
+    /// another computer or a drand mirror) instead of fetched. Checked
+    /// against the beacon's public key before it is used.
+    pub beacon: Option<Vec<u8>>,
     /// Restore only the entries these patterns match (format 5): an exact
     /// path, a folder (everything under it), a bare file or folder name found
     /// anywhere, or a pattern with `*` and `?` matched against the name or the
@@ -193,6 +201,8 @@ pub struct ListOptions {
     pub protection: Option<Protection>,
     /// Your identity, for a video that was locked for people.
     pub identity: Option<Identity>,
+    /// A time capsule's beacon signature, as for [`DecodeOptions::beacon`].
+    pub beacon: Option<Vec<u8>>,
     /// Resolved ffmpeg and ffprobe, from [`crate::find_ffmpeg`].
     pub tools: FfmpegTools,
 }
@@ -288,6 +298,8 @@ pub struct EncodeReport {
     pub recipients: u8,
     /// The video carries your signature.
     pub signed: bool,
+    /// When the video opens, for a time capsule (Unix seconds).
+    pub opens_at: Option<i64>,
     /// The finished video was decoded again and matched.
     pub verified: bool,
     /// Frames per second of the video.
@@ -360,7 +372,7 @@ pub struct VideoInfo {
     pub recipients: u8,
     /// The video carries a signature (who signed it is only visible after opening it).
     pub signed: bool,
-    /// A live video (spec 5.4d): restoring it gives back its inner video,
+    /// A live video (spec 5.4e): restoring it gives back its inner video,
     /// and the ATV browser extension plays it from YouTube.
     pub live: bool,
     /// Name of the video codec, as ffprobe reports it.
@@ -376,6 +388,46 @@ pub struct VideoInfo {
     /// The file's own frame size when a site resized the video; it is read
     /// scaled back to `resolution`. `None` for a video at its ATV size.
     pub resized_from: Option<(u32, u32)>,
+    /// The time capsule's lock, when the video is one.
+    pub time_lock: Option<TimeLockInfo>,
+}
+
+/// A time capsule (spec 5.4d): the video cannot be opened before round
+/// `round` of the drand quicknet beacon, by anyone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimeLock {
+    /// The drand quicknet round; see [`TimeLock::at`].
+    pub round: u64,
+    /// `true`: anyone with the video can open it after the date, with no
+    /// other lock (not protected against quantum computers). `false`: the
+    /// people or password it is locked for are needed too.
+    pub anyone_after: bool,
+}
+
+#[cfg(feature = "native")]
+impl TimeLock {
+    /// A time lock that opens at `time` (Unix seconds), checked to be in the
+    /// future and at most [`crate::MAX_YEARS_AHEAD`] years away.
+    pub fn at(time: i64, anyone_after: bool) -> Result<Self, crate::AtvError> {
+        Ok(TimeLock {
+            round: crate::timelock::check_opening_time(time, crate::timelock::now())?,
+            anyone_after,
+        })
+    }
+
+    /// When it opens, in Unix seconds.
+    pub fn opens_at(&self) -> i64 {
+        crate::timelock::opens_at(self.round)
+    }
+}
+
+/// What a video's time lock says, read without opening it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimeLockInfo {
+    /// When it opens, in Unix seconds. `None` for a beacon this ATV doesn't know.
+    pub opens_at: Option<i64>,
+    pub round: u64,
+    pub anyone_after: bool,
 }
 
 /// A rough prediction for the summary strip, made before encoding.

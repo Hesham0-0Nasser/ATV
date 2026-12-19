@@ -66,6 +66,8 @@ mod stream;
 #[cfg(test)]
 mod testutil;
 #[cfg(feature = "native")]
+mod timelock;
+#[cfg(feature = "native")]
 mod tools;
 mod types;
 mod youtube;
@@ -94,6 +96,11 @@ pub use lab::{DamageReport, measure_damage};
 #[cfg(feature = "native")]
 pub use selective::list;
 #[cfg(feature = "native")]
+pub use timelock::{
+    BEACON_SERVERS, MAX_YEARS_AHEAD, WARN_YEARS_AHEAD, beacon_address, check_opening_time,
+    is_far_ahead, now as unix_now, opens_at as time_capsule_opens_at, parse_beacon,
+};
+#[cfg(feature = "native")]
 pub use tools::{
     Release, Tool, install as install_tool, is_newer, latest_release, managed_program,
     program_file, program_version, wants_update,
@@ -101,7 +108,7 @@ pub use tools::{
 pub use types::{
     CancelToken, Cell, DecodeOptions, DecodeReport, EncodeOptions, EncodeReport, Estimate, Event,
     FPS, FileList, ListOptions, ListedEntry, Mode, Preview, Resolution, RestoredFile, Stage,
-    VideoCodec, VideoInfo,
+    TimeLock, TimeLockInfo, VideoCodec, VideoInfo,
 };
 pub use youtube::{
     DownloadProgress, OnlineVideo, YouTubeLink, YtDlp, download as download_youtube,

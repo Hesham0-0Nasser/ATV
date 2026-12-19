@@ -66,7 +66,7 @@ const SIGNATURE_CONTEXT: &[u8] = b"ATV v1 signature";
 /// Format 5's label and ML-DSA context: the signature covers the slot block
 /// and the file list too (spec 6.6, review point 1).
 const SIGNATURE_CONTEXT_V5: &[u8] = b"ATV v5 signature";
-/// Context for live videos (spec 5.4d).
+/// Context for live videos (spec 5.4e).
 const SIGNATURE_CONTEXT_LIVE: &[u8] = b"ATV v5 live signature";
 
 /// Your identity: the secret that opens videos locked for you and signs as you.
@@ -461,7 +461,7 @@ pub(crate) enum Signed<'a> {
         slots: &'a [u8; 32],
         index: &'a [u8; 32],
     },
-    /// Live (spec 5.4d): the hash of the slot block, the hash of the live
+    /// Live (spec 5.4e): the hash of the slot block, the hash of the live
     /// info and setup data, and the Merkle root over the sealed segments.
     Live {
         slots: &'a [u8; 32],

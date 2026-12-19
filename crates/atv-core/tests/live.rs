@@ -1,4 +1,4 @@
-//! Live videos through real ffmpeg (spec 5.4d). They need an ffmpeg with the
+//! Live videos through real ffmpeg (spec 5.4e). They need an ffmpeg with the
 //! SVT-AV1 and Opus encoders (gyan.dev's full build): set ATV_TEST_SVT_FFMPEG
 //! to one, or have one first on PATH. Skipped with a message otherwise.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -72,6 +72,7 @@ fn decode(
             identity,
             only: Vec::new(),
             tools: tools.clone(),
+            beacon: None,
         },
         &mut |_| {},
         &CancelToken::new(),
@@ -169,6 +170,7 @@ fn a_password_live_video_round_trips_to_a_playable_video() {
                 protection: Some(password()),
                 identity: None,
                 tools: tools.clone(),
+                beacon: None,
             },
             &mut |_| {},
             &CancelToken::new(),

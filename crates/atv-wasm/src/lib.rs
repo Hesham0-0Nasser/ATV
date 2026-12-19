@@ -402,7 +402,7 @@ pub unsafe extern "C" fn atv_verify(
     i32::from(atv_core::live::verify_signature(block, header, sha256).is_ok())
 }
 
-// ---------- live decode (spec 5.4d) ----------
+// ---------- live decode (spec 5.4e) ----------
 
 use atv_core::AtvError;
 use atv_core::live::LiveSession;

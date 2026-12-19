@@ -26,7 +26,7 @@ pub(crate) const CHUNK_LEN: usize = 65_536;
 /// Bytes of authentication tag after each chunk.
 pub(crate) const TAG_LEN: usize = 16;
 
-const KEY_LEN: usize = 32;
+pub(crate) const KEY_LEN: usize = 32;
 const KEY_FILE_MAGIC: &str = "ATV-KEY-1";
 const STREAM_KEY_INFO: &[u8] = b"ATV v1 stream key";
 
@@ -447,7 +447,7 @@ pub(crate) fn associated_data(
     associated
 }
 
-fn hkdf_key(salt: &[u8], material: &[u8], info: &[&[u8]]) -> Result<Key, AtvError> {
+pub(crate) fn hkdf_key(salt: &[u8], material: &[u8], info: &[&[u8]]) -> Result<Key, AtvError> {
     let mut key: Key = Zeroizing::new([0u8; KEY_LEN]);
     Hkdf::<Sha256>::new(Some(salt), material)
         .expand_multi_info(info, key.as_mut_slice())
@@ -460,7 +460,7 @@ pub(crate) fn v5_stream_key(file_key: &Key, header: &Header) -> Result<Key, AtvE
     hkdf_key(&header.salt, file_key.as_slice(), &[V5_STREAM_KEY_INFO])
 }
 
-/// Live videos (spec 5.4d): the key that seals each segment and the lead-in,
+/// Live videos (spec 5.4e): the key that seals each segment and the lead-in,
 /// from the random file key.
 pub(crate) fn live_segment_key(file_key: &Key, header: &Header) -> Result<Key, AtvError> {
     hkdf_key(&header.salt, file_key.as_slice(), &[LIVE_SEGMENT_INFO])

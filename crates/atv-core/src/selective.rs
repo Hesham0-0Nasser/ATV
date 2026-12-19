@@ -114,6 +114,7 @@ pub fn list(
             resolution,
             opts.protection.as_ref(),
             opts.identity.as_ref(),
+            opts.beacon.as_deref(),
             &ctx,
         )
     };
@@ -132,6 +133,7 @@ pub(crate) fn decode_only(opts: &DecodeOptions, ctx: &Ctx) -> Result<DecodeRepor
         &opts.only,
         opts.protection.as_ref(),
         opts.identity.as_ref(),
+        opts.beacon.as_deref(),
         ctx,
     )
 }
@@ -141,9 +143,10 @@ pub(crate) fn list_from<V: SeekVideo>(
     resolution: Resolution,
     protection: Option<&Protection>,
     identity: Option<&Identity>,
+    beacon: Option<&[u8]>,
     ctx: &Ctx,
 ) -> Result<FileList, AtvError> {
-    let opened = Opened::open(video, resolution, protection, identity, ctx)?;
+    let opened = Opened::open(video, resolution, protection, identity, beacon, ctx)?;
     let body = opened.find_body(video, ctx)?;
     ctx.set_stage(Stage::CheckingIntegrity);
     let checked = opened.read_tail(video, &body, ctx)?;
@@ -179,9 +182,10 @@ pub(crate) fn restore_only<V: SeekVideo>(
     only: &[String],
     protection: Option<&Protection>,
     identity: Option<&Identity>,
+    beacon: Option<&[u8]>,
     ctx: &Ctx,
 ) -> Result<DecodeReport, AtvError> {
-    let opened = Opened::open(video, resolution, protection, identity, ctx)?;
+    let opened = Opened::open(video, resolution, protection, identity, beacon, ctx)?;
     let body = opened.find_body(video, ctx)?;
     let checked = opened.read_tail(video, &body, ctx)?;
     let entries = &checked.index.entries;
@@ -577,6 +581,7 @@ impl Opened {
         resolution: Resolution,
         protection: Option<&Protection>,
         identity: Option<&Identity>,
+        beacon: Option<&[u8]>,
         ctx: &Ctx,
     ) -> Result<Self, AtvError> {
         let mut source = video.frames_from(0)?;
@@ -595,7 +600,7 @@ impl Opened {
         let unit_payload = frames.unit_payload() as u64;
         drop(frames);
         drop(source);
-        let key = decode::unlock_v5(&header, &raw, &slot_block, protection, identity)?;
+        let key = decode::unlock_v5(&header, &raw, &slot_block, protection, identity, beacon)?;
         let sealing = match (key, header.encrypted) {
             (Some(key), true) => Some(decode::sealing_v5(&key, &header, &raw, &slot_block)?),
             (None, false) => None,
@@ -935,7 +940,7 @@ mod tests {
     ) -> Result<DecodeReport, AtvError> {
         let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
         with_ctx(|ctx| {
-            restore_only(video, RES, out, &names, protection, identity, ctx)
+            restore_only(video, RES, out, &names, protection, identity, None, ctx)
                 .map_err(|error| ctx.resolve(error))
         })
     }
@@ -961,7 +966,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let encoded = encode_v5(&sample(dir.path()), Mode::Lossless, true, &OPEN);
         let mut video = MemoryVideo::new(encoded.frames);
-        let list = with_ctx(|ctx| list_from(&mut video, RES, None, None, ctx)).unwrap();
+        let list = with_ctx(|ctx| list_from(&mut video, RES, None, None, None, ctx)).unwrap();
         assert_eq!(list.files, 7);
         // Files are listed by type and name, so the copy comes first and
         // "one.bin" is the one stored as a duplicate of it.
@@ -1105,6 +1110,7 @@ mod tests {
                 protection: None,
                 recipients: &[bob_public],
                 signer: Some(&alice),
+                time_lock: None,
             },
         );
         let mut video = MemoryVideo::new(encoded.frames);
@@ -1114,7 +1120,7 @@ mod tests {
         let report = only_with(&mut video, &out, &["b.txt"], None, Some(&bob)).unwrap();
         assert_eq!(fs::read(out.join("b.txt")).unwrap(), b"bee");
         assert_eq!(report.signer.unwrap().name, "Alice");
-        let list = with_ctx(|ctx| list_from(&mut video, RES, None, Some(&bob), ctx)).unwrap();
+        let list = with_ctx(|ctx| list_from(&mut video, RES, None, Some(&bob), None, ctx)).unwrap();
         assert_eq!(list.files, 2);
     }
 
@@ -1145,7 +1151,7 @@ mod tests {
         );
         let mut video = MemoryVideo::new(encoded.frames.clone());
         // Listing reads only the ends of the video and checks the signature.
-        let list = with_ctx(|ctx| list_from(&mut video, RES, None, None, ctx)).unwrap();
+        let list = with_ctx(|ctx| list_from(&mut video, RES, None, None, None, ctx)).unwrap();
         let signer = list.signer.unwrap();
         assert_eq!(signer.name, "Alice");
         assert_eq!(signer.fingerprint, alice_public.fingerprint());

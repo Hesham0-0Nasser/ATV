@@ -1,4 +1,4 @@
-//! Making a live video with ffmpeg (spec 5.4d, desktop only).
+//! Making a live video with ffmpeg (spec 5.4e, desktop only).
 //!
 //! 1. ffmpeg re-encodes the input as AV1 (SVT-AV1) and Opus in fragmented
 //!    MP4, with a key frame exactly every 2 seconds, so each fragment is one
