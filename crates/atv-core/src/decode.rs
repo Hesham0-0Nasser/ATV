@@ -3,7 +3,8 @@
 //! and `probe`, which reads only the header frame.
 
 use std::ffi::OsString;
-use std::io::{self, Read};
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use crate::archive::{self, Staging};
@@ -22,7 +23,8 @@ use crate::identity::{self, Identity, SIGNATURE_LEN, STANZA_LEN, Signed, Signer}
 use crate::progress::Ctx;
 use crate::stream::{HASH_LEN, HashingReader, TrailerReader};
 use crate::types::{
-    CancelToken, DecodeOptions, DecodeReport, Event, Resolution, RestoredFile, Stage, VideoInfo,
+    CancelToken, DecodeOptions, DecodeReport, Event, Mode, Resolution, RestoredFile, Stage,
+    VideoInfo,
 };
 
 /// The zstd stream inside a video. zstd itself failing means the data is not
@@ -72,6 +74,18 @@ fn run(opts: &DecodeOptions, ctx: &Ctx) -> Result<DecodeReport, AtvError> {
             .frames
             .map(|frames| frames.saturating_sub(HEADER_FRAMES)),
     );
+    let mut decoder = Decoder::spawn(&opts.tools, &opts.video, None, sizing.scale_to)?;
+    // A live video restores to its inner video (spec 5.4d).
+    let (header, raw) = frames::read_header(
+        &mut decoder,
+        sizing.resolution,
+        &mut Vec::new(),
+        &mut Vec::new(),
+    )?;
+    if header.live {
+        return restore_live(&mut decoder, sizing.resolution, &header, &raw, opts, ctx);
+    }
+    drop(decoder);
     let mut decoder = Decoder::spawn(&opts.tools, &opts.video, None, sizing.scale_to)?;
     restore(
         &mut decoder,
@@ -546,6 +560,103 @@ pub(crate) fn restore<S: FrameSource>(
     })
 }
 
+/// Restore a live video: its inner video (AV1 and Opus in fragmented MP4)
+/// is written as `<video name>.mp4` in the output folder. Every segment must
+/// come back and check out, or nothing is kept (`Damaged`).
+fn restore_live<S: FrameSource>(
+    source: &mut S,
+    resolution: Resolution,
+    header: &Header,
+    raw: &[u8; HEADER_LEN],
+    opts: &DecodeOptions,
+    ctx: &Ctx,
+) -> Result<DecodeReport, AtvError> {
+    use sha2::Digest as _;
+    let Mode::Robust { cell, parity } = header.mode else {
+        return Err(AtvError::NotAtvVideo);
+    };
+    ctx.set_stage(Stage::ReadingFrames);
+    let grid = crate::live_stream::LiveGrid::new(resolution, cell, parity);
+    fs::create_dir_all(&opts.output_dir)?;
+    let stem = opts
+        .video
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "live video".to_string());
+    let mut name = format!("{stem}.mp4");
+    let mut n = 2;
+    while opts.output_dir.join(&name).exists() {
+        name = format!("{stem} ({n}).mp4");
+        n += 1;
+    }
+    let part = opts.output_dir.join(format!(".{name}.part"));
+    let result = (|| {
+        let file = File::create(&part)?;
+        let mut out = HashingWriter {
+            inner: io::BufWriter::new(file),
+            hasher: Sha256::new(),
+        };
+        let read = crate::live_stream::read_live(
+            source,
+            &grid,
+            header,
+            raw,
+            opts.protection.as_ref(),
+            opts.identity.as_ref(),
+            &mut out,
+            ctx,
+        )?;
+        out.inner.flush()?;
+        if let Some(&first) = read.lost.first() {
+            return Err(AtvError::Damaged {
+                frame: u64::from(first) * u64::from(read.info.groups_per_segment()) * 15,
+            });
+        }
+        Ok((read, out.hasher.finalize()))
+    })();
+    let (read, digest) = match result {
+        Ok(done) => done,
+        Err(error) => {
+            let _ = fs::remove_file(&part);
+            return Err(error);
+        }
+    };
+    let path = opts.output_dir.join(&name);
+    fs::rename(&part, &path)?;
+    ctx.emit_now();
+    Ok(DecodeReport {
+        output_dir: opts.output_dir.clone(),
+        items: vec![path],
+        files: vec![RestoredFile {
+            path: PathBuf::from(&name),
+            size: read.bytes,
+        }],
+        total_bytes: read.bytes,
+        sha256: digest.into(),
+        repaired_bytes: read.repaired,
+        skipped_entries: 0,
+        signer: Some(read.signer),
+    })
+}
+
+/// Passes bytes on and hashes them.
+struct HashingWriter<W: Write> {
+    inner: W,
+    hasher: Sha256,
+}
+
+impl<W: Write> Write for HashingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        sha2::Digest::update(&mut self.hasher, &buf[..n]);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 /// Apply the top-level renames made while moving items into the output folder.
 pub(crate) fn renamed(path: &Path, moved: &[(OsString, OsString)]) -> PathBuf {
     let mut parts = path.components();
@@ -605,6 +716,7 @@ pub fn probe(video: &Path, tools: &FfmpegTools) -> Result<VideoInfo, AtvError> {
         needs_identity: header.recipients > 0,
         recipients: header.recipients,
         signed: header.signed,
+        live: header.live,
         codec: stream.codec,
         seconds: stream.seconds,
         frames: stream.frames,
@@ -1609,8 +1721,6 @@ pub(crate) mod tests {
     }
 
     // ---------------------------------------------------------------- people (spec 6.5)
-
-    use std::io::Write as _;
 
     use crate::crypto::SealWriter;
     use crate::identity::{self as ids, Identity, PublicIdentity};

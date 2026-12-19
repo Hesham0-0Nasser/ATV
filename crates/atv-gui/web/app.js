@@ -1497,6 +1497,27 @@ function closeDialog() {
   focusBeforeDialog?.focus?.();
 }
 
+// ------------------------------------------------------- live videos in the browser
+
+/** Requests that ended (the browser gave up or asked again) before being shown. */
+const LIVE_CLOSED = new Set();
+
+/** The ATV extension asks for a live video's key while the identity is locked: ask for the passphrase, then answer. */
+async function liveRequest(id) {
+  let view;
+  try {
+    view = await withIdentity(() => invoke("live_request_view", { id }));
+  } catch (error) {
+    // Cancelled passphrase or a problem: the browser is told no.
+    invoke("answer_live_request", { id, allow: false });
+    return;
+  }
+  // The identity is unlocked now and opens the video: the browser plays it
+  // with no further question (owner's decision, 16 Dec 2026).
+  if (view.notForYou || LIVE_CLOSED.has(id)) return;
+  invoke("answer_live_request", { id, allow: true });
+}
+
 // ------------------------------------------------------- identity passphrase
 
 const CANCELLED = Symbol("cancelled");
@@ -2165,6 +2186,8 @@ function wire() {
     if (fix === "install") await installTool("ytdlp");
     else if (fix === "check") { S.page = "settings"; await loadTools("now"); }
   });
+  listen("live-request", (event) => liveRequest(event.payload.id));
+  listen("live-request-closed", (event) => LIVE_CLOSED.add(event.payload.id));
   listen("history-changed", (event) => { S.history = event.payload; if (S.page === "history") render(); });
 
   // Drag and drop from the operating system (spec 9.4): Tauri's own webview events.

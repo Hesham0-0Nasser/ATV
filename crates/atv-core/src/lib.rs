@@ -18,6 +18,8 @@
 //! - [`measure_damage`] compares a copy of a video with its original (for testing sites).
 //! - [`find_ytdlp`], [`youtube_details`] and [`download_youtube`] fetch a video from YouTube.
 //! - [`latest_release`] and [`install_tool`] keep ffmpeg, yt-dlp and Deno up to date.
+//! - [`live`] holds the pieces of live decode that also build for WebAssembly
+//!   (without the default "native" feature).
 //!
 //! Jobs report progress through a callback taking [`Event`] and can be stopped
 //! from another thread with a [`CancelToken`]. Nothing here reads a whole input
@@ -26,11 +28,20 @@
 // A style lint new in Rust 1.100. The loops it points at are correct and
 // measured; rewriting them would touch code unrelated to the lint.
 #![allow(clippy::chunks_exact_to_as_chunks)]
+// Without "native" (the WebAssembly build for live decode), the whole-video
+// encoder and decoder are left out, so parts only they use go unused.
+#![cfg_attr(not(feature = "native"), allow(dead_code, unused_imports))]
+// On WebAssembly the standard library's process and file handles are empty
+// stand-ins without Drop, so the drops that close pipes and files on real
+// systems look pointless to clippy there.
+#![cfg_attr(target_family = "wasm", allow(clippy::drop_non_drop))]
 
 mod archive;
 mod contacts;
 mod crypto;
+#[cfg(feature = "native")]
 mod decode;
+#[cfg(feature = "native")]
 mod encode;
 mod error;
 mod ffmpeg;
@@ -39,14 +50,22 @@ mod frames;
 mod identity;
 mod identity_file;
 mod invite;
+#[cfg(feature = "native")]
 mod lab;
 mod ldpc;
+pub mod live;
+#[cfg(feature = "native")]
+mod live_encode;
+mod live_format;
+mod live_stream;
 mod progress;
 mod robust;
+#[cfg(feature = "native")]
 mod selective;
 mod stream;
 #[cfg(test)]
 mod testutil;
+#[cfg(feature = "native")]
 mod tools;
 mod types;
 mod youtube;
@@ -56,7 +75,9 @@ pub use crypto::{
     MIN_PASSWORD_SCORE, PasswordStrength, Protection, SecretString, generate_key_file,
     password_strength,
 };
+#[cfg(feature = "native")]
 pub use decode::{decode, probe};
+#[cfg(feature = "native")]
 pub use encode::{encode, estimate, estimate_packed, measure_packed};
 pub use error::AtvError;
 pub use ffmpeg::{FfmpegTools, find_ffmpeg};
@@ -68,8 +89,11 @@ pub use identity_file::{
     relock_identity, unlock_identity, write_identity, write_public_identity,
 };
 pub use invite::{APP_LINK_BASE, ContactId, Invite, InviteScanner, QR_PART_DATA, ScanProgress};
+#[cfg(feature = "native")]
 pub use lab::{DamageReport, measure_damage};
+#[cfg(feature = "native")]
 pub use selective::list;
+#[cfg(feature = "native")]
 pub use tools::{
     Release, Tool, install as install_tool, is_newer, latest_release, managed_program,
     program_file, program_version, wants_update,

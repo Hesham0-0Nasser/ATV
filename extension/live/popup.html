@@ -1,0 +1,28 @@
+<!doctype html>
+<!-- ATV live: the toolbar popup. Unlocks a password video playing in the
+     current tab (the password goes only to the ATV player frame). -->
+<meta charset="utf-8">
+<style>
+  :root { color-scheme: dark; font: 13px/1.4 system-ui, sans-serif; }
+  body { margin: 0; padding: 14px 16px; width: 300px; background: #1c1c20; color: #fff; }
+  h1 { font-size: 14px; margin: 0 0 8px; }
+  p { margin: 0 0 10px; color: #c9c9d1; }
+  input[type=password] { width: 100%; box-sizing: border-box; padding: 7px 9px; border-radius: 8px; border: 1px solid #555; background: #111; color: #fff; font: inherit; }
+  label { display: flex; gap: 6px; align-items: center; margin: 8px 0; color: #c9c9d1; }
+  button { font: inherit; color: #fff; background: #3a7bfd; border: 0; border-radius: 8px; padding: 6px 12px; cursor: pointer; }
+  button.plain { background: transparent; color: #9ab4ff; padding: 4px 0; }
+  #status { min-height: 1.4em; color: #c9c9d1; margin-top: 6px; }
+  .small { font-size: 11px; color: #9a9aa4; margin-top: 10px; }
+</style>
+<h1>ATV live</h1>
+<p>Unlock a password-locked ATV live video playing in this tab.</p>
+<form id="form">
+  <input id="password" type="password" autocomplete="off" placeholder="Video password" autofocus>
+  <label><input id="remember" type="checkbox"> Remember this video on this computer</label>
+  <button type="submit">Unlock</button>
+</form>
+<div id="status"></div>
+<div class="small">Videos locked for you open through the ATV app, which asks you first. <span id="count"></span>
+  <button class="plain" id="forget" type="button">Forget remembered videos</button></div>
+<script src="keys.js"></script>
+<script src="popup.js"></script>

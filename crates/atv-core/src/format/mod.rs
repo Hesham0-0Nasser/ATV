@@ -4,10 +4,14 @@ pub(crate) mod block;
 pub(crate) mod grid;
 pub(crate) mod header;
 pub(crate) mod index;
+#[cfg(feature = "native")]
 pub(crate) mod seekable;
 pub(crate) mod slots;
 
 use crate::types::{Mode, Resolution};
+
+/// The largest piece a format 5 reader accepts, which bounds its memory.
+pub(crate) const MAX_PIECE_SIZE: u32 = 16 * 1024 * 1024;
 
 /// Reed-Solomon codeword length in bytes (Robust mode).
 pub(crate) const CODEWORD: usize = 255;

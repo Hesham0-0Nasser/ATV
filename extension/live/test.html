@@ -1,0 +1,41 @@
+<!doctype html>
+<!-- Local test page for the ATV live player (development only, not loaded
+     by the extension). It runs the real shim.js and player.html, with a
+     local ATV live video standing in for YouTube's player:
+       test.html?v=<video URL>
+     window.atvTest lets a test fake a low stream size or a hidden tab. -->
+<meta charset="utf-8">
+<title>ATV live player test</title>
+<style>
+  body { margin: 0; background: #111; color: #ccc; font: 13px system-ui; }
+  #movie_player { position: relative; width: 960px; height: 540px; margin: 10px; background: #000; }
+  #movie_player video { width: 100%; height: 100%; }
+</style>
+<div id="movie_player"><video id="yt" muted playsinline></video></div>
+<pre id="log"></pre>
+<script>
+  // What the content script expects from the extension, on a normal page.
+  window.chrome = { runtime: { getURL: (path) => new URL(path, location.href).href } };
+  const q = new URLSearchParams(location.search);
+  const yt = document.getElementById("yt");
+  yt.src = q.get("v");
+  window.atvTest = { height: null, hidden: false, lines: [] };
+  // A stream smaller than the upload, as YouTube's quality menu would give.
+  Object.defineProperty(yt, "videoHeight", {
+    get: () => window.atvTest.height ?? HTMLVideoElement.prototype.__lookupGetter__("videoHeight").call(yt),
+  });
+  Object.defineProperty(document, "hidden", { get: () => window.atvTest.hidden });
+  window.atvTest.hide = (on) => {
+    window.atvTest.hidden = on;
+    document.dispatchEvent(new Event("visibilitychange"));
+  };
+  // Keep the player's progress lines where a test can read them.
+  const log = console.log;
+  console.log = (...args) => {
+    const line = args.join(" ");
+    if (line.startsWith("[ATV live]")) window.atvTest.lines.push(line);
+    log(...args);
+  };
+</script>
+<script src="reader.js"></script>
+<script src="shim.js"></script>

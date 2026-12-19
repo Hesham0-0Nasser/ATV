@@ -1,0 +1,18 @@
+<!doctype html>
+<!-- Local test page for the spike: plays a video from this server and runs
+     the same reader as the extension. Use ?v=<video URL>&ref=<reference URL>. -->
+<meta charset="utf-8">
+<title>ATV live spike test</title>
+<body style="margin:0;background:#111">
+<video id="v" controls muted playsinline style="width:100%;max-height:100vh"></video>
+<script src="frame.js"></script>
+<script src="reader.js"></script>
+<script src="spike.js"></script>
+<script>
+  const q = new URLSearchParams(location.search);
+  const video = document.getElementById("v");
+  if (q.get("v")) video.src = q.get("v");
+  if (q.get("ref")) {
+    fetch(q.get("ref")).then((r) => r.arrayBuffer()).then((b) => __atvSpike.loadReference(b, q.get("ref")));
+  }
+</script>

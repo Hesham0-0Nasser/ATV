@@ -121,7 +121,7 @@ impl Index {
         let table_sha256 = reader.hash()?;
         if count > MAX_ENTRIES
             || piece_size == 0
-            || piece_size > crate::format::seekable::MAX_PIECE_SIZE
+            || piece_size > crate::format::MAX_PIECE_SIZE
             || count.saturating_mul(ENTRY_FIXED_LEN) > bytes.len()
         {
             return Err(AtvError::Corrupt);
@@ -271,11 +271,13 @@ impl<'a> Cursor<'a> {
 }
 
 /// Compress the index record for the body.
+#[cfg(feature = "native")]
 pub(crate) fn pack(record: &[u8]) -> Result<Vec<u8>, AtvError> {
     zstd::bulk::compress(record, 3).map_err(AtvError::Io)
 }
 
 /// Unpack the body's file list, refusing anything over [`MAX_INDEX_LEN`].
+#[cfg(feature = "native")]
 pub(crate) fn unpack(packed: &[u8]) -> Result<Vec<u8>, AtvError> {
     zstd::bulk::Decompressor::new()
         .map_err(AtvError::Io)?

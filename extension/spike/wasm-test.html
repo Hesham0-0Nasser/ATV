@@ -1,0 +1,32 @@
+<!doctype html>
+<!-- Local page for build plan step 2: runs the WebAssembly core in a Worker.
+     Driven from the console (or a test driver) through window.atvWasm. -->
+<meta charset="utf-8">
+<title>ATV WebAssembly test</title>
+<pre id="out">ATV WebAssembly test page</pre>
+<script>
+  const worker = new Worker("wasm-worker.js");
+  let next = 0;
+  const waiting = new Map();
+  worker.onmessage = (e) => {
+    const done = waiting.get(e.data.id);
+    waiting.delete(e.data.id);
+    if (e.data.error) done.reject(new Error(e.data.error));
+    else done.resolve(e.data.result);
+  };
+  function call(cmd, extra = {}, transfer = []) {
+    const id = ++next;
+    return new Promise((resolve, reject) => {
+      waiting.set(id, { resolve, reject });
+      worker.postMessage({ id, cmd, ...extra }, transfer);
+    });
+  }
+  window.atvWasm = {
+    load: (url) => call("load", { url: new URL(url, location.href).href }),
+    bench: () => call("bench"),
+    recoverDump: async (url) => {
+      const dump = await (await fetch(url)).arrayBuffer();
+      return call("recoverDump", { dump }, [dump]);
+    },
+  };
+</script>

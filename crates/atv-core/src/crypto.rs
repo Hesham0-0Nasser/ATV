@@ -61,6 +61,7 @@ pub struct PasswordStrength {
 /// Judge a password with zxcvbn, which knows common passwords, words, names,
 /// dates, keyboard patterns and substitutions. Only the first 100 characters
 /// are looked at.
+#[cfg(feature = "native")]
 pub fn password_strength(password: &str) -> PasswordStrength {
     let entropy = zxcvbn::zxcvbn(password, &[]);
     let score = entropy.score() as u8;
@@ -71,6 +72,18 @@ pub fn password_strength(password: &str) -> PasswordStrength {
             .feedback()
             .and_then(|feedback| feedback.warning())
             .map(|warning| warning.to_string()),
+    }
+}
+
+/// Without "native" (the WebAssembly build) zxcvbn is left out: it pulls in
+/// browser glue code. Live decode never judges a password, so every password
+/// counts as too weak here, and nothing that needs a strong one can be made.
+#[cfg(not(feature = "native"))]
+pub fn password_strength(_password: &str) -> PasswordStrength {
+    PasswordStrength {
+        score: 0,
+        enough: false,
+        warning: Some("password strength is not checked in this build".to_string()),
     }
 }
 
@@ -413,6 +426,7 @@ pub(crate) fn unlock(protection: Option<&Protection>, header: &Header) -> Result
 
 const V5_STREAM_KEY_INFO: &[u8] = b"ATV v5 stream key";
 const V5_COMMITMENT_INFO: &[u8] = b"ATV v5 key commitment";
+const LIVE_SEGMENT_INFO: &[u8] = b"ATV v5 live segments";
 const V5_PASSWORD_SLOT_INFO: &[u8] = b"ATV v5 password slot";
 /// Length of a password slot's body: the wrapped file key and its tag.
 pub(crate) const PASSWORD_SLOT_LEN: usize = KEY_LEN + TAG_LEN;
@@ -444,6 +458,12 @@ fn hkdf_key(salt: &[u8], material: &[u8], info: &[&[u8]]) -> Result<Key, AtvErro
 /// Version 5: the key that seals the body, from the random file key.
 pub(crate) fn v5_stream_key(file_key: &Key, header: &Header) -> Result<Key, AtvError> {
     hkdf_key(&header.salt, file_key.as_slice(), &[V5_STREAM_KEY_INFO])
+}
+
+/// Live videos (spec 5.4d): the key that seals each segment and the lead-in,
+/// from the random file key.
+pub(crate) fn live_segment_key(file_key: &Key, header: &Header) -> Result<Key, AtvError> {
+    hkdf_key(&header.salt, file_key.as_slice(), &[LIVE_SEGMENT_INFO])
 }
 
 /// Version 5: the commitment to the file key stored in the header, so every

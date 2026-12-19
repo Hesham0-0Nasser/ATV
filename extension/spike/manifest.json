@@ -1,0 +1,31 @@
+{
+  "manifest_version": 3,
+  "name": "ATV live decode spike",
+  "version": "0.0.1",
+  "description": "Measures whether ATV video frames can be read from YouTube's player. Development spike, not for release.",
+  "content_scripts": [
+    {
+      "matches": [
+        "https://www.youtube.com/watch*",
+        "https://www.youtube.com/embed/*"
+      ],
+      "js": [
+        "frame.js",
+        "reader.js",
+        "spike.js"
+      ],
+      "all_frames": true,
+      "run_at": "document_idle"
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": [
+        "refs/*"
+      ],
+      "matches": [
+        "https://www.youtube.com/*"
+      ]
+    }
+  ]
+}

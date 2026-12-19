@@ -66,6 +66,8 @@ const SIGNATURE_CONTEXT: &[u8] = b"ATV v1 signature";
 /// Format 5's label and ML-DSA context: the signature covers the slot block
 /// and the file list too (spec 6.6, review point 1).
 const SIGNATURE_CONTEXT_V5: &[u8] = b"ATV v5 signature";
+/// Context for live videos (spec 5.4d).
+const SIGNATURE_CONTEXT_LIVE: &[u8] = b"ATV v5 live signature";
 
 /// Your identity: the secret that opens videos locked for you and signs as you.
 /// Kept in an `.atvid` file (see `identity_file`): plain, locked with a
@@ -459,6 +461,13 @@ pub(crate) enum Signed<'a> {
         slots: &'a [u8; 32],
         index: &'a [u8; 32],
     },
+    /// Live (spec 5.4d): the hash of the slot block, the hash of the live
+    /// info and setup data, and the Merkle root over the sealed segments.
+    Live {
+        slots: &'a [u8; 32],
+        info: &'a [u8; 32],
+        root: &'a [u8; 32],
+    },
 }
 
 impl Signed<'_> {
@@ -466,6 +475,7 @@ impl Signed<'_> {
         match self {
             Signed::Files(_) => SIGNATURE_CONTEXT,
             Signed::Indexed { .. } => SIGNATURE_CONTEXT_V5,
+            Signed::Live { .. } => SIGNATURE_CONTEXT_LIVE,
         }
     }
 
@@ -473,6 +483,9 @@ impl Signed<'_> {
         match self {
             Signed::Files(sha256) => sha256.to_vec(),
             Signed::Indexed { slots, index } => [slots.as_slice(), index.as_slice()].concat(),
+            Signed::Live { slots, info, root } => {
+                [slots.as_slice(), info.as_slice(), root.as_slice()].concat()
+            }
         }
     }
 }
@@ -517,7 +530,7 @@ pub(crate) fn sign_over(
             .expanded_key()
             .sign_deterministic(&message, label)
             .map_err(|_| AtvError::Io(io::Error::other("signing failed")))?,
-        Signed::Indexed { .. } => {
+        Signed::Indexed { .. } | Signed::Live { .. } => {
             let rnd = match rnd {
                 Some(rnd) => rnd,
                 None => random_bytes::<32>()?,

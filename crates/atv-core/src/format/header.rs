@@ -44,6 +44,9 @@ const COMMITMENT: std::ops::Range<usize> = 59..91;
 pub(crate) const MAX_SLOTS: u8 = 64;
 
 const MAGIC: [u8; 4] = *b"ATV1";
+/// Header byte 5 for a live video (spec 5.4d). 2 is kept for the camera's
+/// Screen mode.
+const LIVE_MODE: u8 = 3;
 
 const FLAG_COMPRESSED: u8 = 1 << 0;
 const FLAG_ENCRYPTED: u8 = 1 << 1;
@@ -89,6 +92,9 @@ pub(crate) struct Header {
     pub slots: u8,
     /// Version 5: commitment to the file key (spec 6.6). Zero when not encrypted.
     pub commitment: [u8; 32],
+    /// A live video (spec 5.4d): Robust frames carrying AV1 segments, mode
+    /// byte 3. Always version 5, locked and signed.
+    pub live: bool,
 }
 
 impl Header {
@@ -113,6 +119,7 @@ impl Header {
             nonce_prefix: [0; 19],
             slots: 0,
             commitment: [0; 32],
+            live: false,
         }
     }
 
@@ -136,6 +143,7 @@ impl Header {
         raw[4] = self.version;
         let (mode, cell, parity) = match self.mode {
             Mode::Lossless => (0, 1, 0),
+            Mode::Robust { cell, parity } if self.live => (LIVE_MODE, cell.pixels() as u8, parity),
             Mode::Robust { cell, parity } => (1, cell.pixels() as u8, parity),
         };
         raw[5] = mode;
@@ -206,6 +214,15 @@ impl Header {
                 cell: Cell::C8,
                 parity,
             },
+            // Mode 3: live (spec 5.4d), Robust frames, version 5 only.
+            (LIVE_MODE, 4) if valid_parity(parity) && version == VERSION_5 => Mode::Robust {
+                cell: Cell::C4,
+                parity,
+            },
+            (LIVE_MODE, 8) if valid_parity(parity) && version == VERSION_5 => Mode::Robust {
+                cell: Cell::C8,
+                parity,
+            },
             // Mode 2 is kept for the camera's Screen mode (spec 6.6, "Room
             // for later"): a newer ATV, not a broken file.
             (2, _) if version == VERSION_5 => return Err(AtvError::UnsupportedVersion { version }),
@@ -248,6 +265,7 @@ impl Header {
             nonce_prefix,
             slots: 0,
             commitment: [0; 32],
+            live: raw[5] == LIVE_MODE,
         };
         if version == VERSION_5 {
             check_v5(raw, &mut header)?;
@@ -301,6 +319,10 @@ fn check_v5(raw: &[u8; HEADER_LEN], header: &mut Header) -> Result<(), AtvError>
         count == 0 && !secret
     };
     if !slots_fit {
+        return refuse();
+    }
+    // A live video is always locked and signed (owner's decision, 16 Dec 2026).
+    if header.live && !(header.encrypted && header.signed) {
         return refuse();
     }
     let argon = raw[12..24].iter().any(|&byte| byte != 0);
@@ -431,6 +453,7 @@ mod tests {
             nonce_prefix: [9; 19],
             slots: 0,
             commitment: [0; 32],
+            live: false,
         }
     }
 
