@@ -13,7 +13,9 @@ use crate::decode::read_video;
 use crate::error::AtvError;
 use crate::ffmpeg::{Decoder, Encoder};
 use crate::format::block::BLOCK_HEADER_LEN;
-use crate::format::header::{HEADER_LEN, Header, VERSION_3, VERSION_4};
+use crate::format::header::{
+    HEADER_LEN, Header, MAX_SLOTS, RULE_ALL_GROUPS, RULE_TIME_ONLY, VERSION_3, VERSION_4,
+};
 use crate::format::index::{self, Index, TRAILER_LEN, Trailer};
 use crate::format::seekable::{self, PIECE_SIZE, PieceWriter};
 use crate::format::slots::{self, Slot};
@@ -23,9 +25,10 @@ use crate::identity::{self, Identity, PublicIdentity, SIGNATURE_LEN, STANZA_LEN,
 use crate::progress::Ctx;
 use crate::robust::{GROUP_FRAMES, GroupRepair};
 use crate::stream::{HASH_LEN, HashingWriter};
+use crate::timelock;
 use crate::types::{
     CancelToken, Cell, EncodeOptions, EncodeReport, Estimate, Event, FPS, Mode, Resolution, Stage,
-    VideoCodec,
+    TimeLock, VideoCodec,
 };
 
 /// Size of a tar block. Headers and file contents are padded to this.
@@ -137,6 +140,11 @@ fn run(opts: &EncodeOptions, ctx: &Ctx) -> Result<EncodeReport, AtvError> {
     check_output_is_not_an_input(&opts.output, &opts.inputs)?;
     if !opts.older_format {
         return run_v5(opts, plan, frame_rate, codec, ctx);
+    }
+    if opts.time_lock.is_some() {
+        return Err(AtvError::invalid(
+            "a time capsule needs the current format: turn off the older format",
+        ));
     }
 
     // The header, and the key if the video is to be encrypted. Deriving the
@@ -266,6 +274,7 @@ fn run(opts: &EncodeOptions, ctx: &Ctx) -> Result<EncodeReport, AtvError> {
         encrypted: header.encrypted,
         recipients: header.recipients,
         signed: header.signed,
+        opens_at: opts.time_lock.as_ref().map(TimeLock::opens_at),
         verified: opts.verify,
         frame_rate,
         verify_repaired_bytes,
@@ -294,6 +303,7 @@ fn run_v5(
     let locked = lock_video_v5(
         opts.protection.as_ref(),
         &opts.recipients,
+        opts.time_lock.as_ref(),
         opts.sign_with.is_some(),
         &mut header,
     )?;
@@ -405,6 +415,7 @@ fn run_v5(
         encrypted: header.encrypted,
         recipients: header.recipients,
         signed: header.signed,
+        opens_at: opts.time_lock.as_ref().map(TimeLock::opens_at),
         verified: opts.verify,
         frame_rate,
         verify_repaired_bytes,
@@ -430,9 +441,14 @@ pub(crate) struct LockedV5 {
 /// commitment, then wrap the file key in a slot for each way in, with the
 /// finished header as associated data. A password or key file and people
 /// are still not combined.
+///
+/// With a time lock (spec 5.4d): combined, the person or password slots wrap
+/// a random group key and the file key is that and the time key together;
+/// anyone after the date, the time key is the file key.
 pub(crate) fn lock_video_v5(
     protection: Option<&Protection>,
     recipients: &[PublicIdentity],
+    time_lock: Option<&TimeLock>,
     signed: bool,
     header: &mut Header,
 ) -> Result<LockedV5, AtvError> {
@@ -441,7 +457,39 @@ pub(crate) fn lock_video_v5(
             "lock a video with a password or key file, or for people; not both",
         ));
     }
-    if protection.is_none() && recipients.is_empty() {
+    let ways_in = protection.is_some() || !recipients.is_empty();
+    match time_lock {
+        Some(time) if time.anyone_after && ways_in => {
+            return Err(AtvError::invalid(
+                "\"anyone, after the date\" can't also have people or a password: turn one off",
+            ));
+        }
+        Some(time) if !time.anyone_after && !ways_in => {
+            return Err(AtvError::invalid(
+                "a time capsule also needs people or a password, unless it is for anyone after the date",
+            ));
+        }
+        Some(time) if time.round == 0 => {
+            return Err(AtvError::invalid("a time capsule needs a date"));
+        }
+        Some(time) if time.anyone_after => {
+            header.encrypted = true;
+            header.unlock_rule = RULE_TIME_ONLY;
+            header.slots = 1;
+            header.salt = crypto::random_bytes()?;
+            header.nonce_prefix = crypto::random_bytes()?;
+            let (body, file_key) = timelock::seal(time.round, &header.salt)?;
+            header.commitment = crypto::v5_commitment(&file_key, header)?;
+            header.signed = signed;
+            return Ok(LockedV5 {
+                key: Some(crypto::v5_stream_key(&file_key, header)?),
+                raw: header.to_bytes(),
+                slot_block: slots::build(&[Slot::new(slots::TYPE_TIME_LOCK, body)])?,
+            });
+        }
+        _ => {}
+    }
+    if !ways_in {
         // Not locked. A signature is still allowed: anyone can open the
         // video and check who signed it (a public post).
         header.signed = signed;
@@ -451,22 +499,42 @@ pub(crate) fn lock_video_v5(
             slot_block: Vec::new(),
         });
     }
-    let file_key = crypto::lock_v5(protection, recipients.len(), header)?;
+    // Without a time lock, the slots wrap the file key itself; with one,
+    // they wrap group 0's key.
+    if time_lock.is_some() && recipients.len() >= usize::from(MAX_SLOTS) {
+        return Err(AtvError::invalid(format!(
+            "a time capsule can be locked for at most {} people",
+            MAX_SLOTS - 1
+        )));
+    }
+    let group_key = crypto::lock_v5(protection, recipients.len(), header)?;
+    let mut file_key = group_key.clone();
+    let mut time_slot = None;
+    if let Some(time) = time_lock {
+        let (body, time_key) = timelock::seal(time.round, &header.salt)?;
+        file_key = timelock::combine(&group_key, &time_key, &header.salt)?;
+        header.commitment = crypto::v5_commitment(&file_key, header)?;
+        header.unlock_rule = RULE_ALL_GROUPS;
+        header.slots += 1;
+        time_slot = Some(Slot {
+            kind: slots::TYPE_TIME_LOCK,
+            group: 1,
+            body,
+        });
+    }
     header.signed = signed;
     let raw = header.to_bytes();
-    let slots = match protection {
-        Some(protection) => vec![Slot {
-            kind: slots::TYPE_PASSWORD,
-            body: crypto::seal_password_slot(protection, &file_key, header, &raw)?,
-        }],
-        None => identity::seal_for(recipients, &file_key, &raw)?
+    let mut slots: Vec<Slot> = match protection {
+        Some(protection) => vec![Slot::new(
+            slots::TYPE_PASSWORD,
+            crypto::seal_password_slot(protection, &group_key, header, &raw)?,
+        )],
+        None => identity::seal_for(recipients, &group_key, &raw)?
             .chunks(STANZA_LEN)
-            .map(|stanza| Slot {
-                kind: slots::TYPE_PERSON,
-                body: stanza.to_vec(),
-            })
+            .map(|stanza| Slot::new(slots::TYPE_PERSON, stanza.to_vec()))
             .collect(),
     };
+    slots.extend(time_slot);
     Ok(LockedV5 {
         key: Some(crypto::v5_stream_key(&file_key, header)?),
         raw,

@@ -74,6 +74,22 @@ pub enum AtvError {
     #[error("this password is too easy to guess: use a longer phrase, or add a key file")]
     WeakPassword,
 
+    /// The video is a time capsule and its time has not come.
+    /// `opens_at` is in Unix seconds; the app shows it in local time.
+    #[error("this video is a time capsule: it opens on {} UTC", utc_text(*.opens_at))]
+    TimeLocked { opens_at: i64 },
+
+    /// The time capsule's time has come, but no drand server gave the
+    /// beacon that opens it (offline?). `detail` says what each one did.
+    #[error(
+        "this time capsule could be opened now, but the drand beacon could not be fetched: check the internet connection and try again ({detail})"
+    )]
+    BeaconUnavailable { opens_at: i64, detail: String },
+
+    /// A beacon signature given by hand is not the one for this time capsule.
+    #[error("this beacon signature is not the one that opens this time capsule")]
+    BadBeacon,
+
     /// A data frame could not be read back. `frame` counts data frames from 0.
     #[error("the video is too damaged to restore (data frame {frame} could not be recovered)")]
     Damaged { frame: u64 },
@@ -131,6 +147,27 @@ impl AtvError {
             message: message.into(),
         }
     }
+}
+
+/// `2027-06-01 18:30` for a Unix time, in UTC (the engine knows no time zone).
+pub(crate) fn utc_text(time: i64) -> String {
+    let days = time.div_euclid(86_400);
+    let seconds = time.rem_euclid(86_400);
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}",
+        seconds / 3_600,
+        seconds % 3_600 / 60
+    )
 }
 
 fn key_required_message(password: &bool, key_file: &bool) -> &'static str {

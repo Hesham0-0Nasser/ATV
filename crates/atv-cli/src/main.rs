@@ -174,6 +174,23 @@ struct EncodeArgs {
     /// files, so it can only be listed and restored whole
     #[arg(long)]
     older_format: bool,
+    /// Make a time capsule: nobody can open the video before this time, not
+    /// even you. A date (2027-06-01, opens at midnight), a date and time in
+    /// your time zone (2027-06-01 14:30), RFC 3339 (2027-06-01T14:30:00+02:00)
+    /// or a delay (+30d, +12h, +90m). It is combined with the password, key
+    /// file or people as usual: both are needed. Opening needs the internet
+    /// once, to fetch the drand beacon for that time
+    #[arg(long, value_name = "WHEN")]
+    open_after: Option<String>,
+    /// With --open-after: anyone with the video can open it after the date,
+    /// with no password or identity. This part is not protected against
+    /// quantum computers
+    #[arg(
+        long,
+        requires = "open_after",
+        conflicts_with_all = ["no_encrypt", "password", "password_stdin", "key_file", "to"]
+    )]
+    anyone_after_date: bool,
 }
 
 #[derive(Args)]
@@ -197,6 +214,10 @@ struct DecodeArgs {
     /// more. Only the parts of the video that hold them are read
     #[arg(long, value_name = "PATH")]
     only: Vec<String>,
+    /// For a time capsule on a computer that cannot reach drand: the beacon
+    /// signature for its round, in hex (`atv info` shows where to read it)
+    #[arg(long, value_name = "HEX")]
+    beacon: Option<String>,
 }
 
 #[derive(Args)]
@@ -212,6 +233,10 @@ struct ListArgs {
     /// Your identity file (.atvid), for a video locked for specific people
     #[arg(long, value_name = "FILE")]
     identity: Option<PathBuf>,
+    /// For a time capsule on a computer that cannot reach drand: the beacon
+    /// signature for its round, in hex (`atv info` shows where to read it)
+    #[arg(long, value_name = "HEX")]
+    beacon: Option<String>,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -534,7 +559,8 @@ fn encode(args: EncodeArgs, tools: FfmpegTools, cancel: &CancelToken) -> Result<
         .map(|path| atv_core::read_public_identity(path))
         .collect::<Result<Vec<_>, _>>()?;
     let sign_with = args.sign.as_deref().map(open_identity).transpose()?;
-    let protection = if args.no_encrypt || !recipients.is_empty() {
+    let time_lock = time_capsule(&args)?;
+    let protection = if args.no_encrypt || args.anyone_after_date || !recipients.is_empty() {
         None
     } else {
         let password = if args.password_stdin {
@@ -568,6 +594,7 @@ fn encode(args: EncodeArgs, tools: FfmpegTools, cancel: &CancelToken) -> Result<
             atv_core::VideoCodec::H264
         },
         older_format: args.older_format,
+        time_lock,
         tools,
     };
     let mut progress = ProgressLine::new();
@@ -603,6 +630,7 @@ fn encode(args: EncodeArgs, tools: FfmpegTools, cancel: &CancelToken) -> Result<
     );
     let locked_with = match &options.protection {
         None if report.recipients > 0 => people.as_str(),
+        None if args_anyone(&options) => "encrypted until the date",
         None => "not encrypted",
         Some(Protection {
             password: Some(_),
@@ -637,6 +665,18 @@ fn encode(args: EncodeArgs, tools: FfmpegTools, cancel: &CancelToken) -> Result<
         println!(
             "  error correction repaired {} while verifying",
             plural(report.verify_repaired_bytes, "byte")
+        );
+    }
+    if let Some(opens_at) = report.opens_at {
+        let who = if args_anyone(&options) {
+            "then anyone with the video can open it"
+        } else {
+            "then it also needs what it is locked with"
+        };
+        println!(
+            "  time capsule: opens on {} ({}), {who}",
+            local_text(opens_at),
+            from_now(opens_at)
         );
     }
     println!("  SHA-256 {}", hex(&report.sha256));
@@ -700,6 +740,7 @@ fn needs_file_list(info: &VideoInfo, what: &str) -> Result<(), AtvError> {
 fn list(args: ListArgs, tools: FfmpegTools, cancel: &CancelToken) -> Result<(), AtvError> {
     let info = atv_core::probe(&args.video, &tools)?;
     needs_file_list(&info, "restore it with `atv decode` to see what is inside")?;
+    not_yet(&info, args.beacon.is_some())?;
     let (protection, identity) = secrets(
         &info,
         args.password_stdin,
@@ -710,12 +751,13 @@ fn list(args: ListArgs, tools: FfmpegTools, cancel: &CancelToken) -> Result<(), 
         video: args.video,
         protection,
         identity,
+        beacon: beacon(args.beacon.as_deref())?,
         tools,
     };
     let mut progress = ProgressLine::new();
     let result = atv_core::list(&options, &mut |event| progress.show(&event), cancel);
     progress.clear();
-    let list = result?;
+    let list = result.inspect_err(|error| explain_time_capsule(error, &info))?;
     for entry in &list.entries {
         match entry.kind {
             EntryKind::Folder => println!("{:>10}  {}/", "", entry.path),
@@ -752,6 +794,7 @@ fn decode(args: DecodeArgs, tools: FfmpegTools, cancel: &CancelToken) -> Result<
     if !args.only.is_empty() {
         needs_file_list(&info, "it can only be restored whole: leave out --only")?;
     }
+    not_yet(&info, args.beacon.is_some())?;
     let (protection, identity) = secrets(
         &info,
         args.password_stdin,
@@ -765,12 +808,13 @@ fn decode(args: DecodeArgs, tools: FfmpegTools, cancel: &CancelToken) -> Result<
         protection,
         identity,
         only: args.only,
+        beacon: beacon(args.beacon.as_deref())?,
         tools,
     };
     let mut progress = ProgressLine::new();
     let result = atv_core::decode(&options, &mut |event| progress.show(&event), cancel);
     progress.clear();
-    let report = result?;
+    let report = result.inspect_err(|error| explain_time_capsule(error, &info))?;
 
     println!(
         "Restored {} ({}) into {}",
@@ -835,6 +879,22 @@ fn print_info(video: &Path, info: &VideoInfo) {
         (false, false) => String::new(),
     };
     println!("Encrypted:   {}{needs}", yes_no(info.encrypted));
+    if let Some(lock) = &info.time_lock {
+        let when = match lock.opens_at {
+            Some(time) => format!("opens on {} ({})", local_text(time), from_now(time)),
+            None => "locked to a beacon this ATV does not know".to_string(),
+        };
+        let who = if lock.anyone_after {
+            "; then anyone can open it"
+        } else {
+            "; then it also needs what it is locked with"
+        };
+        println!("Time capsule: {when}{who}");
+        println!(
+            "             beacon: {}",
+            atv_core::beacon_address(lock.round)
+        );
+    }
     println!("Compressed:  {}", yes_no(info.compressed));
     if info.format_version >= 5 {
         println!("File list:   yes (atv list shows it; atv decode --only restores part)");
@@ -860,6 +920,163 @@ fn print_info(video: &Path, info: &VideoInfo) {
     }
     println!("Size:        {}", human_bytes(info.file_bytes));
     println!("Codec:       {}", info.codec);
+}
+
+fn args_anyone(options: &EncodeOptions) -> bool {
+    options.time_lock.is_some_and(|lock| lock.anyone_after)
+}
+
+/// The time lock `--open-after` asks for, checked before any work is done.
+fn time_capsule(args: &EncodeArgs) -> Result<Option<atv_core::TimeLock>, AtvError> {
+    let Some(when) = &args.open_after else {
+        return Ok(None);
+    };
+    if args.no_encrypt {
+        return Err(invalid(
+            "a time capsule is encrypted until its date: leave out --no-encrypt, \
+             or add --anyone-after-date so anyone can open it after the date",
+        ));
+    }
+    if args.older_format {
+        return Err(invalid(
+            "a time capsule needs the current format: leave out --older-format",
+        ));
+    }
+    let now = atv_core::unix_now();
+    let time = parse_when(when, now)?;
+    let lock = atv_core::TimeLock::at(time, args.anyone_after_date)?;
+    let opens_at = lock.opens_at();
+    if atv_core::is_far_ahead(opens_at, now) {
+        eprintln!(
+            "warning: this opens more than {} years from now. Opening it needs the drand \
+             beacon, run by the League of Entropy, to still be online then.",
+            atv_core::WARN_YEARS_AHEAD
+        );
+    }
+    if args.anyone_after_date {
+        eprintln!(
+            "warning: after {}, anyone who has this video can open it, with no password. \
+             Until then nobody can, not even you. Unlike ATV's other locks, the time \
+             lock is not protected against future quantum computers.",
+            local_text(opens_at)
+        );
+    }
+    Ok(Some(lock))
+}
+
+/// Read `--open-after`: a delay (+30d, +12h, +90m), RFC 3339, or a date and
+/// time in the local time zone. Returns Unix seconds.
+fn parse_when(text: &str, now: i64) -> Result<i64, AtvError> {
+    use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, TimeZone};
+    let text = text.trim();
+    let wrong = || {
+        invalid(&format!(
+            "--open-after {text:?} is not a time ATV understands: use a date like 2027-06-01, \
+             a date and time like \"2027-06-01 14:30\", or a delay like +30d, +12h or +90m"
+        ))
+    };
+    if let Some(delay) = text.strip_prefix('+') {
+        let (number, unit) = delay.split_at(delay.len().saturating_sub(1));
+        let number: i64 = number.parse().map_err(|_| wrong())?;
+        let unit = match unit {
+            "d" => 86_400,
+            "h" => 3_600,
+            "m" => 60,
+            _ => return Err(wrong()),
+        };
+        return number
+            .checked_mul(unit)
+            .and_then(|seconds| now.checked_add(seconds))
+            .ok_or_else(wrong);
+    }
+    if let Ok(time) = DateTime::parse_from_rfc3339(text) {
+        return Ok(time.timestamp());
+    }
+    let naive = [
+        "%Y-%m-%d %H:%M",
+        "%Y-%m-%dT%H:%M",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%dT%H:%M:%S",
+    ]
+    .iter()
+    .find_map(|format| NaiveDateTime::parse_from_str(text, format).ok())
+    .or_else(|| {
+        NaiveDate::parse_from_str(text, "%Y-%m-%d")
+            .ok()
+            .and_then(|date| date.and_hms_opt(0, 0, 0))
+    })
+    .ok_or_else(wrong)?;
+    Local
+        .from_local_datetime(&naive)
+        .earliest()
+        .map(|time| time.timestamp())
+        .ok_or_else(|| {
+            invalid("that time does not exist in your time zone (a clock change): pick another")
+        })
+}
+
+/// Unix seconds as a date and time in the local time zone.
+fn local_text(time: i64) -> String {
+    use chrono::{Local, TimeZone};
+    match Local.timestamp_opt(time, 0).single() {
+        Some(local) => local.format("%Y-%m-%d %H:%M (UTC%:z)").to_string(),
+        None => format!("{time} (Unix time)"),
+    }
+}
+
+/// "in 3 days", "in 5 hours", "now".
+fn from_now(time: i64) -> String {
+    let left = time - atv_core::unix_now();
+    if left <= 0 {
+        return "it can be opened now".to_string();
+    }
+    let (count, unit) = if left < 3_600 {
+        ((left + 59) / 60, "minute")
+    } else if left < 86_400 {
+        ((left + 3_599) / 3_600, "hour")
+    } else {
+        ((left + 43_200) / 86_400, "day")
+    };
+    format!("in {}", plural(count as u64, unit))
+}
+
+/// Before a time capsule's date, say so before asking for any password.
+fn not_yet(info: &VideoInfo, beacon_given: bool) -> Result<(), AtvError> {
+    match info.time_lock.and_then(|lock| lock.opens_at) {
+        Some(opens_at) if !beacon_given && opens_at > atv_core::unix_now() => {
+            let error = AtvError::TimeLocked { opens_at };
+            explain_time_capsule(&error, info);
+            Err(error)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The beacon given with --beacon, if any.
+fn beacon(text: Option<&str>) -> Result<Option<Vec<u8>>, AtvError> {
+    text.map(atv_core::parse_beacon).transpose()
+}
+
+/// Say more about a time capsule that did not open.
+fn explain_time_capsule(error: &AtvError, info: &VideoInfo) {
+    let round = info.time_lock.map(|lock| lock.round);
+    match error {
+        AtvError::TimeLocked { opens_at } => eprintln!(
+            "This video is a time capsule. It opens on {} ({}).",
+            local_text(*opens_at),
+            from_now(*opens_at)
+        ),
+        AtvError::BeaconUnavailable { .. } => {
+            if let Some(round) = round {
+                eprintln!(
+                    "On a computer that cannot reach drand, open {} on another device and \
+                     pass its \"signature\" with --beacon.",
+                    atv_core::beacon_address(round)
+                );
+            }
+        }
+        _ => {}
+    }
 }
 
 fn print_damage(report: &atv_core::DamageReport) {
@@ -1026,7 +1243,10 @@ fn group_digits(number: u64) -> String {
 fn plural(count: u64, noun: &str) -> String {
     let word = if count == 1 {
         noun.to_string()
-    } else if let Some(stem) = noun.strip_suffix('y') {
+    } else if let Some(stem) = noun
+        .strip_suffix('y')
+        .filter(|stem| !stem.ends_with(['a', 'e', 'o']))
+    {
         format!("{stem}ies")
     } else {
         format!("{noun}s")
@@ -1111,5 +1331,53 @@ mod tests {
     fn the_command_line_is_well_formed() {
         use clap::CommandFactory;
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn open_after_reads_delays_dates_and_rfc_3339() {
+        use chrono::{Local, NaiveDate, TimeZone};
+        let now = 1_800_000_000;
+        assert_eq!(parse_when("+30d", now).unwrap(), now + 30 * 86_400);
+        assert_eq!(parse_when("+12h", now).unwrap(), now + 12 * 3_600);
+        assert_eq!(parse_when(" +90m ", now).unwrap(), now + 90 * 60);
+        assert_eq!(
+            parse_when("2027-06-01T14:30:00+02:00", now).unwrap(),
+            1_811_853_000
+        );
+        assert_eq!(
+            parse_when("2027-06-01T12:30:00Z", now).unwrap(),
+            1_811_853_000
+        );
+        let local = |hour, minute| {
+            let naive = NaiveDate::from_ymd_opt(2027, 6, 1)
+                .unwrap()
+                .and_hms_opt(hour, minute, 0)
+                .unwrap();
+            Local
+                .from_local_datetime(&naive)
+                .earliest()
+                .unwrap()
+                .timestamp()
+        };
+        assert_eq!(parse_when("2027-06-01", now).unwrap(), local(0, 0));
+        assert_eq!(parse_when("2027-06-01 14:30", now).unwrap(), local(14, 30));
+        assert_eq!(parse_when("2027-06-01T14:30", now).unwrap(), local(14, 30));
+        for wrong in [
+            "tomorrow",
+            "+3w",
+            "+d",
+            "2027-13-01",
+            "",
+            "+99999999999999999d",
+        ] {
+            assert!(parse_when(wrong, now).is_err(), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn days_and_entries_are_pluralised() {
+        assert_eq!(plural(2, "day"), "2 days");
+        assert_eq!(plural(2, "entry"), "2 entries");
+        assert_eq!(plural(1, "day"), "1 day");
     }
 }
