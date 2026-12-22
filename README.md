@@ -26,8 +26,9 @@
   - **Robust:** blocks of 4 × 4 or 8 × 8 pixels with LDPC error correction (H.264, or AV1 for smaller uploads). Made to survive sites that re-compress video.
 - **Where is this video going?** Pick *Keep as a file*, *WhatsApp from a phone* or *YouTube* and ATV chooses the settings that were tested to work there. *Custom* lets you choose everything yourself.
 - **Encryption.** XChaCha20-Poly1305 with a key from a password (Argon2id), a key file, or both. An encrypted video looks like random static; without the secret it cannot be turned back into files. Passwords that are easy to guess are refused unless a key file is used too.
-- **Lock for people, and sign.** Create an identity, share its public file, and others can lock a video so that only you can open it, with no password to send. Videos can also carry your signature, kept inside the encryption. Both use post-quantum algorithms (ML-KEM-1024 and ML-DSA-87) together with X25519 and Ed25519, so they hold unless both are broken. The post-quantum libraries have not been independently audited yet. An identity file has no password: keep it private.
+- **Lock for people, and sign.** Create an identity, share its public file, and others can lock a video so that only you can open it, with no password to send. Videos can also carry your signature, kept inside the encryption. Both use post-quantum algorithms (ML-KEM-1024 and ML-DSA-87) together with X25519 and Ed25519, so they hold unless both are broken. The post-quantum libraries have not been independently audited yet. An identity file can have a passphrase; without one, anyone with a copy can use it, so keep it private.
 - **Time capsules.** Lock a video to a date and time: nobody can open it before then, not even you. By default the password or people are still needed after the date; you can also let anyone with the video open it then. It uses the public drand beacon (the League of Entropy), so opening needs the internet once. Unlike the other locks, the time lock is not post-quantum.
+- **Live videos (preview).** Upload a live video to YouTube and watch the video inside it right there in YouTube's player, with the ATV browser extension for Chrome: no download, no restore. Live videos are always locked and signed; a video locked for you just plays, a password video asks for the password and can remember it. Make one with `atv encode --live` (not in the app yet); it needs ffmpeg's full build, which ATV installs.
 - **Contacts and groups.** Add people from their invite link or code, mark them Verified once you have compared fingerprints, and lock a video for a whole group in one step. Contacts stay on your computer; a video never says who it is locked for.
 - **Compression.** zstd with long-distance matching, so data repeated within 512 MB, such as copies of a file in different folders, is stored once. ATV measures the real size before you start.
 - **Restore from YouTube links.** Paste a link on the Decode screen; ATV downloads the best copy and restores it.
@@ -50,6 +51,15 @@ On first start, a short setup wizard installs the free tools ATV works with, fro
 <p align="center"><img alt="The first-run setup wizard" src="assets/screenshot-setup.png" width="60%"></p>
 
 You can run the wizard again from Settings → Tools, which also keeps the tools up to date.
+
+### Browser extension: ATV live (preview, Chrome on Windows)
+
+Download `ATV-live-extension_<version>.zip` from the Releases page and unzip it to a folder you keep. Then:
+
+1. Open `chrome://extensions`, turn on **Developer mode**, choose **Load unpacked** and pick that folder.
+2. For videos locked for you, run `powershell -ExecutionPolicy Bypass -File register-host.ps1` once in that folder. It tells Chrome about the helper (`atv.exe`, next to the script), for your Windows user only. Password videos work without this step.
+
+Your identity never enters the browser: the helper sends back only the key of the video you are watching. YouTube must play at 720p or higher.
 
 ### macOS
 
