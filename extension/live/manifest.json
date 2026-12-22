@@ -2,7 +2,8 @@
   "manifest_version": 3,
   "name": "ATV live",
   "version": "0.1.0",
-  "description": "Plays ATV live videos that you hold the key for, inside YouTube's player. Development build.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAuU/ogH4I9P+n9upgYrvt/DuZoq85sGn/OUXZbgqSfjr7KTkrkY7HbPlx5u40c3cWMvinYeA3xM/ncbF5OMbWxYOVsve3GXq4U9tUAv6pLpF23p5o7IM1vNE8YIas3kfY4vjWle9607UzSSqIwDMx5JDZZF+lQCsc3UCISlmQz8x4nDXT2VV7fVuIC8995Hln2R2OvylN1x2we67XYrMbijv1Imr/l3+r6YDTHvUEuhzDdiunxqcUIFzQTZfF+wKclVDI79dDT+/2x7vFLcdP0SxaEmkdK/KPGCuq03BBQWT0CGFDltgE7w4C8s67bFKwG4s3AMFXWWlbmmF6tEdFXwIDAQAB",
+  "description": "Plays ATV live videos that you hold the key for, inside YouTube's player. Preview: load it unpacked.",
   "content_scripts": [
     {
       "matches": [
